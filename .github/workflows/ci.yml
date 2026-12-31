@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit and protocol tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Smoke-run demos
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        run: |
+          python demo/demo_game.py > /dev/null
+          python demo/demo_ai_players.py > /dev/null
+      - name: Check MCP tool registry
+        run: python -c "from werewolf.server import TOOLS, HANDLERS; names = [t['name'] for t in TOOLS]; assert len(names) == len(set(names)) == len(HANDLERS) == 40, len(names); print(len(names), 'tools ok')"
