@@ -73,6 +73,41 @@
 | `player_revive` | `player`, `reason?` | 复活，移出 `dead` 频道 |
 | `journal` | `since?=0`, `kind?` | 事件日志（`next_seq` 用于增量拉取） |
 
+## AI 玩家（AI seat）
+
+详见 [`ai_players.md`](ai_players.md)。`brain`：`llm`（调用 OpenAI 兼容接口，默认）/ `prompt`（提示词交给宿主 AI 扮演）/ `replay`（预设回复队列）。
+
+| 工具 | 参数 | 说明 |
+| --- | --- | --- |
+| `ai_seat_set` | `player`, `brain?=llm`, `persona?`, `model?`, `base_url?`, `temperature?`, `api_key_env?`, `replies?` | 配置一个 AI 座位；`brain=replay` 时 `replies` 必填（回复对象或 JSON 字符串，按顺序消费）。密钥只从环境变量读 |
+| `ai_seat_set_many` | `players?[]`, `brain?=llm`, `persona?`, `personas?{}`, `model?`, `base_url?`, `temperature?`, `api_key_env?` | 批量配置；`players` 省略 = 全部玩家；`personas` = `{玩家: 性格}` 逐人覆盖；不支持 `replay` |
+| `ai_seat_list` | — | 座位列表（`brain`、`persona`、`model`、`decisions`、`replies_remaining`） |
+| `ai_seat_remove` | `player` | 取消座位（变回普通玩家） |
+| `bot_view` | `player`, `limit?` | 玩家安全视角：`you{name,alive,role,properties}`、`players`（名字/存活/AI 标记）、`alive_players`、`dead_players`、`channels`（含 `can_speak`）、`messages`、`phase`、`open_phases`、`legal{say_channels, default_say_channel, whisper_targets, can_act, can_vote}` |
+| `bot_prompt` | `player`, `instruction?` | 返回 `system` / `user` 提示词、`view`、`seconds_left`；不调模型 |
+| `bot_think` | `player`, `instruction?`, `timeout_s?` | 让该座位立即决策并落地。返回 `status`、`reply`、`applied[]`、`errors[]`、`elapsed_ms`、`seconds_left` |
+| `bot_apply` | `player`, `reply`, `phase_id?` | 把外部回复落地；`reply` 为对象或 JSON 字符串；阶段已截止/已关闭 → 整条作废（`late: true`, `LATE_REPLY`） |
+| `bot_run_phase` | `phase_id?`, `players?[]`, `instruction?`, `timeout_s?` | 在打开阶段的剩余时间内**并发**驱动各 AI 座位：模型调用并行、落地串行。返回 `results{玩家: {...}}`、`summary{ran, ok, failed, failed_players, prompt_players}`、`budget_s`、`seconds_left`、`elapsed_ms` |
+
+`bot_think` / `bot_run_phase` 的 `status`：
+
+| status | 含义 |
+| --- | --- |
+| `ok` | 至少一条动作落地且无错误 |
+| `partial` | 部分落地、部分被引擎拒绝（看 `errors`） |
+| `no_action` | 回复了 `{}`，什么都不做 |
+| `rejected` | 有动作但全部被拒 |
+| `TIMEOUT` | 模型在预算内没回（`LLM_TIMEOUT`），或回复到达时已过截止 → 无动作生效 |
+| `PHASE_EXPIRED` | 调用时阶段已截止 / 已关闭，未调模型 |
+| `LLM_ERROR` | HTTP 错误 / 无法连接 / 响应格式不对（见 `error.code`） |
+| `BAD_REPLY` | 模型输出不是合法 JSON 回复（无动作生效） |
+| `NO_MORE_REPLIES` | `replay` 队列已用尽 |
+| `prompt` | `prompt` 大脑：结果里带 `system` / `user`，等宿主 AI 用 `bot_apply` 提交 |
+| `NOT_AI` | `bot_run_phase` 显式点名的玩家没有配置 AI 座位 |
+| `late` | `bot_apply` 时阶段已截止/已关闭，整条作废 |
+
+事件日志新增：`seat_set` `seat_removed` `bot_replied` `bot_failed` `bot_timeout` `bot_reply_late` `bot_skipped` `bot_bad_reply`。
+
 ## 错误码
 
 | code | 含义 |
@@ -84,4 +119,6 @@
 | `DEAD_ACTOR` / `DEAD_VOTER` / `ALREADY_DEAD` / `ALREADY_ALIVE` / `DEAD_WHISPER` | 生死状态不对 |
 | `NOT_RUNNING` / `ALREADY_STARTED` / `GAME_ENDED` / `ROLE_MISSING` | 对局状态不对 |
 | `BAD_VALUE` / `BAD_OP` / `BAD_DURATION` / `BAD_NAME` / `BAD_CHANNEL_KIND` / `BAD_WEIGHT` / `BAD_ASSIGNMENTS` / `BAD_PLAYERS` | 参数非法 |
+| `NO_SEAT` / `BAD_BRAIN` / `BAD_REPLIES` / `BAD_REPLY` / `LATE_REPLY` / `NO_CHANNEL` | AI 座位与 AI 回复：未配置座位 / 大脑类型非法 / replay 队列非法 / 回复不是合法 JSON / 回复迟到整条作废 / 没有可用的默认发言频道 |
+| `LLM_TIMEOUT` / `LLM_HTTP_ERROR` / `LLM_UNREACHABLE` / `LLM_BAD_RESPONSE` | 模型调用失败（出现在 `bot_think` / `bot_run_phase` 结果的 `error.code` 里，不抛异常） |
 | `MISSING_ARG` | 必填参数缺失 |

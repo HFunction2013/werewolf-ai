@@ -16,11 +16,15 @@
 - 投票：`vote_cast(game_id, voter, target)`（弃票传空字符串；票权自动读属性 `vote_weight`）→ `vote_tally`。
 - 生死：`player_kill(player, cause)` / `player_revive(player)`；结束时 `end_game(winner, reason)`。
 - 存档：`save_game` / `load_game`。
+- AI 玩家：`ai_seat_set` / `ai_seat_set_many`（配置 AI 座位：`brain=llm` 自动调模型、`brain=prompt` 由你扮演该玩家、`brain=replay` 预设回复；`persona` 写性格）→ 阶段打开后用 `bot_run_phase(game_id, phase_id, players=[本阶段该行动的人], instruction=…)`。`bot_view` 看某玩家的安全视角（给 AI 玩家喂信息只能用它 / `bot_prompt`，不能把 `game_status`、`prop_get`、`channel_read` 交给玩家）。
 
 ## 二、每一步怎么做
 1. **开局前**：读完 `pack.md` 和所有角色卡。记住每个角色的技能、限制、**超时条款**、初始属性。
 2. **每个夜晚**：按规则顺序逐个 `phase_open`（如 狼人 → 预言家 → 女巫）。给狼人开 `phase_open` 后，把狼人发言用 `say(..., "wolf", ...)` 记下，最终目标用 `act` 记录；预言家的 `act` 后立刻 `prop_modify(预言家, "已查验", "append", {"目标": X, "结果": ...})`，并把结果 `say` 进他的私有频道；女巫先用私有频道告诉他刀口，再收 `act`，用了药就改 `解药`/`毒药` 属性。
 3. **每个阶段**：先 `phase_open`，把时长与截止要求告诉相关玩家；到点 `phase_close`。若引擎回报 `LATE_ACTION`/`LATE_VOTE`，说明该动作无效——按角色卡“超时”条款处理（空刀/放弃/不用药/弃票），必要时用 `prop_set(玩家, "超时", true)` 留痕。
+   - **阶段里有 AI 座位时**：`phase_open` 之后立刻调用 `bot_run_phase(game_id, phase_id=…, players=[按规则本阶段该行动的 AI 玩家], instruction="…")`，它会在阶段剩余时间内**并发**驱动这些 AI 玩家并把回复落地；然后 `phase_close`。看每个玩家的 `status`：`ok / no_action` 正常；`TIMEOUT`（模型超时或迟到，整条作废）、`PHASE_EXPIRED`、`LLM_ERROR`、`BAD_REPLY`、`rejected` 都表示该玩家本阶段**没有有效动作**，按角色卡“超时”条款处理。`brain=prompt` 的座位在结果里是 `status="prompt"`，带 `system`/`user`——你自己扮演出这份回复并用 `bot_apply(game_id, player, reply)` 提交（同样受截止时间约束）。
+   - **别把全部玩家都塞进一个阶段**：狼人行动阶段只传狼人、预言家阶段只传预言家、投票阶段传全部存活玩家；否则无关的 AI 玩家会白白消耗一次模型调用。
+   - AI 死亡后同样可以驱动（如遗言阶段 `players=[出局者]`），它的默认发言频道会自动变成 `dead`。
 4. **结算**：所有夜晚阶段关闭后再统一算结果（解药救下则无人死、被毒者死、猎人开枪等），用 `player_kill` 落地，天亮把死讯（不公布死因）写进 `public`，并允许出局者在 `dead` 频道留遗言（可转述到 `public`）。
 5. **白天**：`phase_open(..., duration_s=每人时长×存活人数, kind="discussion")` 收集公开发言 → `phase_close`；再开 `kind="vote"` 的投票阶段 → `vote_tally` → 按规则处理平票 → `player_kill(被放逐者, cause="投票放逐")`。
 6. **检查胜负**：每次天亮公布死讯后、每次放逐后，按 `pack.md` 的胜负条件判断；满足即 `end_game`。
@@ -31,4 +35,4 @@
 - **超时就是超时**：截止后绝不补发动作，按卡面超时条款执行。
 - **规则文本优先**：任何你没见过的技能/结算争议，回到角色卡与 `pack.md` 的原话；文本没写的，按“最常见的狼人杀惯例”处理并在 `judge` 频道记一条 `say(game_id, "judge", "法官", "裁定：……")`。
 - **新增角色/规则**：玩家想加角色、改规则，用 `role_define` / `pack_define` 写自然语言进去（可 `extends` 继承已有包），然后 `pack_read` 读一遍新卡按卡面执行——不要要求改代码。
-- 玩家名单里既有真人也有 AI 扮演者时：AI 扮演者只给它 `inbox(player)` 的输出与公开信息，不告诉它别人身份；它的发言用 `say(player=...)` 写入，行动用 `act`、投票用 `vote_cast` 提交。
+- 玩家名单里既有真人也有 AI 扮演者时：AI 扮演者只给它 `inbox(player)` 或 `bot_view(player)` 的输出与公开信息，不告诉它别人身份；它的发言用 `say(player=...)` 写入，行动用 `act`、投票用 `vote_cast` 提交。已配置 AI 座位的玩家（`llm` / `replay`）直接交给 `bot_run_phase` / `bot_think`，它们走同一套引擎校验和同一个截止时间。

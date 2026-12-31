@@ -17,15 +17,17 @@ class ToolError(Exception):
 
 
 class McpClient:
-    def __init__(self, project_root: str, packs_dir: str, saves_dir: str):
-        env = dict(os.environ, PYTHONPATH=project_root, PYTHONIOENCODING="utf-8")
+    def __init__(self, project_root: str, packs_dir: str, saves_dir: str, env: dict = None):
+        merged = dict(os.environ, PYTHONPATH=project_root, PYTHONIOENCODING="utf-8")
+        if env:
+            merged.update(env)
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "werewolf.server", "--packs-dir", packs_dir, "--saves-dir", saves_dir],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
             cwd=project_root,
-            env=env,
+            env=merged,
             text=True,
             encoding="utf-8",
             bufsize=1,
