@@ -10,8 +10,8 @@ import os
 import sys
 import time
 
-from . import __version__
-from .engine import Game
+from . import __version__, bots
+from .engine import AI_BRAINS, Game
 from .errors import GameError
 from .packs import PackStore, parse_initial_props
 
@@ -173,6 +173,75 @@ TOOLS = [
     _tool("journal", "查看事件日志（可按 since 序号增量拉取，按 kind 过滤）。", _p(_GID, {"since": {"type": "integer"}, "kind": _S}), ["game_id"]),
     _tool("save_game", "保存对局快照到 saves 目录（或指定路径）。", _p(_GID, {"path": _S}), ["game_id"]),
     _tool("load_game", "从存档文件恢复对局。", {"path": _S}, ["path"]),
+    # ------------------------------------------------------------ AI players
+    _tool(
+        "ai_seat_set",
+        "把一名玩家配置成 AI 玩家（AI 座位）。brain: llm=调用 OpenAI 兼容接口的模型自动决策（默认；环境变量 WEREWOLF_LLM_BASE_URL / WEREWOLF_LLM_API_KEY / WEREWOLF_LLM_MODEL 配置）；prompt=不自己调模型，用 bot_prompt 取提示词交给宿主 AI 扮演，再 bot_apply 提交；replay=按 replies 队列逐条吐出预设回复（离线演示/测试）。persona 是自然语言性格描述。",
+        _p(
+            _GID,
+            {
+                "player": _S,
+                "brain": {"type": "string", "enum": ["llm", "prompt", "replay"]},
+                "persona": _S,
+                "model": _S,
+                "base_url": _S,
+                "temperature": _N,
+                "api_key_env": _S,
+                "replies": {"type": "array", "items": {}, "description": "仅 brain=replay：按顺序使用的回复（JSON 对象或字符串）"},
+            },
+        ),
+        ["game_id", "player"],
+    ),
+    _tool(
+        "ai_seat_set_many",
+        "批量把玩家配置成 AI 玩家。players 省略表示全部玩家；personas 可为不同玩家指定不同性格（{玩家: 性格}），未指定的用 persona。",
+        _p(
+            _GID,
+            {
+                "players": {"type": "array", "items": _S},
+                "brain": {"type": "string", "enum": ["llm", "prompt", "replay"]},
+                "persona": _S,
+                "personas": {"type": "object", "description": "{玩家: 性格描述}"},
+                "model": _S,
+                "base_url": _S,
+                "temperature": _N,
+                "api_key_env": _S,
+            },
+        ),
+        ["game_id"],
+    ),
+    _tool("ai_seat_list", "列出这局的所有 AI 座位（大脑类型、性格、模型、已决策次数、预设回复剩余数）。", _GID, ["game_id"]),
+    _tool("ai_seat_remove", "取消一名玩家的 AI 座位配置（变回普通玩家）。", _p(_GID, {"player": _S}), ["game_id", "player"]),
+    _tool(
+        "bot_view",
+        "AI 玩家视角（安全视图）：只含该玩家自己的身份与属性、它能看到的频道与消息、存活名单、当前阶段剩余时间、可执行动作。不暴露他人身份/属性、他人私有频道与 judge 频道。",
+        _p(_GID, {"player": _S, "limit": {"type": "integer", "description": "只保留最近 N 条消息（0 = 全部）"}}),
+        ["game_id", "player"],
+    ),
+    _tool(
+        "bot_prompt",
+        "返回可直接发给 LLM 的 system / user 提示词：性格 + 规则正文 + 角色卡 + 玩家视角消息 + 阶段倒计时 + 回复格式。由宿主 AI 扮演该玩家时用：bot_prompt → 模型回复 → bot_apply。",
+        _p(_GID, {"player": _S, "instruction": _S}),
+        ["game_id", "player"],
+    ),
+    _tool(
+        "bot_think",
+        "让一个 AI 座位立即决策并落地（llm / replay 大脑）：在阶段剩余时间内调用模型（时间预算 = min(timeout_s, 剩余秒数 - 余量)），把回复经引擎校验落地；prompt 大脑只返回提示词。status: ok / partial / no_action / rejected / late / TIMEOUT / PHASE_EXPIRED / LLM_ERROR / BAD_REPLY / NO_MORE_REPLIES / prompt。",
+        _p(_GID, {"player": _S, "instruction": _S, "timeout_s": _N}),
+        ["game_id", "player"],
+    ),
+    _tool(
+        "bot_apply",
+        "把一份 AI 玩家回复（{say, whisper, act, vote} 的 JSON 对象或字符串）以该玩家身份落地：发言/私聊/行动/投票逐条经引擎校验；若阶段已截止或已关闭，整条回复作废（LATE_REPLY）。",
+        _p(_GID, {"player": _S, "reply": _ANY, "phase_id": _S}),
+        ["game_id", "player", "reply"],
+    ),
+    _tool(
+        "bot_run_phase",
+        "并发驱动所有（或指定）AI 座位在当前/指定打开阶段内完成决策并落地：模型调用并行、落地串行，每个座位的时间预算不超过阶段剩余时间。prompt 大脑的座位返回提示词待宿主 AI 回复；未配置座位的玩家标 NOT_AI。",
+        _p(_GID, {"phase_id": _S, "players": {"type": "array", "items": _S}, "instruction": _S, "timeout_s": _N}),
+        ["game_id"],
+    ),
 ]
 
 TOOL_NAMES = {t["name"] for t in TOOLS}
@@ -419,6 +488,94 @@ def _h_load_game(ctx: Context, a):
     return ctx.restore(_need(a, "path"))
 
 
+def _h_ai_seat_set(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    return g.seat_set(
+        _need(a, "player"),
+        brain=a.get("brain") or "llm",
+        persona=a.get("persona") or "",
+        model=a.get("model") or "",
+        base_url=a.get("base_url") or "",
+        temperature=a.get("temperature"),
+        api_key_env=a.get("api_key_env") or "",
+        replies=a.get("replies"),
+    )
+
+
+def _h_ai_seat_set_many(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    players = a.get("players")
+    if players is None:
+        players = list(g.players)
+    if not isinstance(players, list) or not players:
+        raise GameError("BAD_PLAYERS", "players 必须是非空玩家名数组（省略表示全部玩家）")
+    brain = a.get("brain") or "llm"
+    if brain not in AI_BRAINS:
+        raise GameError("BAD_BRAIN", f"未知的 AI 大脑类型 {brain!r}", "可选：" + " / ".join(sorted(AI_BRAINS)))
+    if brain == "replay":
+        raise GameError("BAD_BRAIN", "批量配置不支持 replay 大脑", "replay 座位没有共享的预设回复，请用 ai_seat_set 逐个配置")
+    personas = a.get("personas") or {}
+    if not isinstance(personas, dict):
+        raise GameError("BAD_VALUE", "personas 必须是 {玩家: 性格} 对象")
+    for name in players:  # validate everything before mutating any seat
+        g._player(name)
+    temperature = a.get("temperature")
+    if temperature is not None and (isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or temperature < 0):
+        raise GameError("BAD_VALUE", "temperature 必须是非负数字")
+    seats = []
+    for name in players:
+        res = g.seat_set(
+            name,
+            brain=brain,
+            persona=personas.get(name, a.get("persona") or ""),
+            model=a.get("model") or "",
+            base_url=a.get("base_url") or "",
+            temperature=temperature,
+            api_key_env=a.get("api_key_env") or "",
+        )
+        seats.append(res["seat"])
+    return {"seats": seats, "count": len(seats)}
+
+
+def _h_ai_seat_list(ctx: Context, a):
+    return ctx.game(_need(a, "game_id")).seat_list()
+
+
+def _h_ai_seat_remove(ctx: Context, a):
+    return ctx.game(_need(a, "game_id")).seat_remove(_need(a, "player"))
+
+
+def _h_bot_view(ctx: Context, a):
+    return ctx.game(_need(a, "game_id")).player_view(_need(a, "player"), limit=int(a.get("limit") or 0))
+
+
+def _h_bot_prompt(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    return bots.prompt_only(ctx.packs, g, _need(a, "player"), a.get("instruction") or "")
+
+
+def _h_bot_think(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    return bots.think(ctx.packs, g, _need(a, "player"), a.get("instruction") or "", timeout_s=a.get("timeout_s"))
+
+
+def _h_bot_apply(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    return bots.apply_reply(g, _need(a, "player"), _need(a, "reply"), phase_id=a.get("phase_id"))
+
+
+def _h_bot_run_phase(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    return bots.run_phase(
+        ctx.packs,
+        g,
+        phase_id=a.get("phase_id"),
+        players=a.get("players"),
+        instruction=a.get("instruction") or "",
+        timeout_s=a.get("timeout_s"),
+    )
+
+
 HANDLERS = {
     "pack_list": _h_pack_list,
     "pack_read": _h_pack_read,
@@ -451,6 +608,15 @@ HANDLERS = {
     "journal": _h_journal,
     "save_game": _h_save_game,
     "load_game": _h_load_game,
+    "ai_seat_set": _h_ai_seat_set,
+    "ai_seat_set_many": _h_ai_seat_set_many,
+    "ai_seat_list": _h_ai_seat_list,
+    "ai_seat_remove": _h_ai_seat_remove,
+    "bot_view": _h_bot_view,
+    "bot_prompt": _h_bot_prompt,
+    "bot_think": _h_bot_think,
+    "bot_apply": _h_bot_apply,
+    "bot_run_phase": _h_bot_run_phase,
 }
 
 INSTRUCTIONS = (
@@ -460,6 +626,10 @@ INSTRUCTIONS = (
     "玩家行动用 act，投票用 vote_cast，结算用 vote_tally；一切状态变化（解药已用、被守护、查验结果、票权）"
     "用 prop_set / prop_modify 记录在玩家属性上。超时后引擎会拒绝动作，按角色卡的“超时”条款处理。"
     "新增角色或规则只需 role_define / pack_define 写入自然语言，不需要改代码。"
+    "AI 玩家：ai_seat_set / ai_seat_set_many 把玩家配置成 AI 座位（llm = 调模型自动决策，prompt = 宿主 AI 扮演，replay = 预设回复）；"
+    "每个计时阶段打开后调用 bot_run_phase 让所有 AI 座位在截止时间内并发决策并落地（或对单个玩家 bot_think / bot_prompt+bot_apply）；"
+    "bot_view 只暴露玩家自己的视角。status=TIMEOUT/LATE/PHASE_EXPIRED 表示该玩家本阶段没有有效动作，"
+    "按角色卡“超时”条款处理。"
 )
 
 

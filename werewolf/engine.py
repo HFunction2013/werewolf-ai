@@ -7,6 +7,7 @@ All game semantics live in natural-language role cards / rule packs that the
 AI judge reads; the judge then drives this table through MCP tools.
 """
 
+import copy
 import time
 
 from .errors import GameError
@@ -14,6 +15,7 @@ from .errors import GameError
 JUDGE_SPEAKERS = {"法官", "judge", "Judge", "JUDGE", "上帝", "gm", "GM", "narrator"}
 ABSTAIN_LABELS = {"弃票", "弃权", "abstain", "pass", "none"}
 CHANNEL_KINDS = {"public", "faction", "private", "dead", "judge"}
+AI_BRAINS = {"llm", "replay", "prompt"}
 
 
 def _now() -> float:
@@ -50,6 +52,7 @@ class Game:
             }
         self.channels = {}
         self.phases = []
+        self.seats = {}  # player -> AI seat config (control plane, not game state)
         self.log = []
         self._seq = 0
         # Every table starts with three fixed channels.
@@ -180,6 +183,130 @@ class Game:
             self.channel_create(dm, "private", [a, b])
         self.say(dm, sender, text)
         return {"channel": dm}
+
+    # ------------------------------------------------------ AI seats (control)
+    def seat_set(self, player: str, brain: str = "llm", persona: str = "", model: str = "", base_url: str = "", temperature=None, api_key_env: str = "", replies=None) -> dict:
+        """Mark a player as an AI seat.  Seat config drives the bot runtime, not the rules."""
+        if self.state == "ended":
+            raise GameError("GAME_ENDED", "游戏已结束，不能再配置 AI 座位")
+        self._player(player)
+        if brain not in AI_BRAINS:
+            raise GameError("BAD_BRAIN", f"未知的 AI 大脑类型 {brain!r}", "可选：" + " / ".join(sorted(AI_BRAINS)))
+        for label, val in (("persona", persona), ("model", model), ("base_url", base_url), ("api_key_env", api_key_env)):
+            if not isinstance(val, str):
+                raise GameError("BAD_VALUE", f"{label} 必须是字符串")
+        if temperature is not None and (not _is_number(temperature) or temperature < 0):
+            raise GameError("BAD_VALUE", "temperature 必须是非负数字")
+        if brain == "replay":
+            if not isinstance(replies, list) or not replies:
+                raise GameError("BAD_REPLIES", "brain=replay 时 replies 必须是非空数组", "元素为回复 JSON（对象或字符串），每次决策按顺序取一条")
+            for item in replies:
+                if not isinstance(item, (dict, str)):
+                    raise GameError("BAD_REPLIES", "replies 的元素必须是 JSON 对象或字符串")
+        seat = {
+            "player": player,
+            "brain": brain,
+            "persona": persona.strip(),
+            "model": model.strip(),
+            "base_url": base_url.strip(),
+            "temperature": temperature,
+            "api_key_env": api_key_env.strip(),
+            "replies": list(replies) if brain == "replay" else [],
+            "decisions": 0,
+            "created_at": _now(),
+        }
+        self.seats[player] = seat
+        self._event("seat_set", player=player, brain=brain)
+        return {"seat": self.seat_view(player)}
+
+    def seat_view(self, player: str) -> dict:
+        self._player(player)
+        seat = self.seats.get(player)
+        if seat is None:
+            raise GameError("NO_SEAT", f"{player} 不是 AI 座位", "先用 ai_seat_set / ai_seat_set_many 配置")
+        view = {k: seat[k] for k in ("player", "brain", "persona", "model", "base_url", "temperature", "api_key_env", "decisions")}
+        view["replies_remaining"] = len(seat.get("replies") or [])
+        return view
+
+    def seat_list(self) -> dict:
+        return {"seats": [self.seat_view(n) for n in self.seats if n in self.players]}
+
+    def seat_remove(self, player: str) -> dict:
+        self._player(player)
+        if player not in self.seats:
+            raise GameError("NO_SEAT", f"{player} 不是 AI 座位")
+        self.seats.pop(player)
+        self._event("seat_removed", player=player)
+        return {"player": player, "removed": True}
+
+    # ------------------------------------------------------------- player view
+    def latest_open_phase(self):
+        opens = [p for p in self.phases if p["status"] == "open"]
+        return opens[-1] if opens else None
+
+    def player_view(self, player: str, limit: int = 0) -> dict:
+        """What a single player is allowed to know: own identity/properties, visible channels and messages, phase clock."""
+        p = self._player(player)
+        alive = p["alive"]
+        visible_channels, messages = [], []
+        for name, ch in self.channels.items():
+            if ch["kind"] == "judge":
+                continue
+            if ch["members"] is not None and player not in ch["members"]:
+                continue
+            can_speak = (
+                self.state == "running"
+                and ch["kind"] != "judge"
+                and (ch["members"] is None or player in ch["members"])
+                and (alive or ch["kind"] == "dead")
+            )
+            visible_channels.append({"name": name, "kind": ch["kind"], "members": ch["members"], "can_speak": can_speak})
+            for m in ch["messages"]:
+                messages.append({"channel": name, "kind": ch["kind"], "speaker": m["speaker"], "text": m["text"], "ts": m["ts"]})
+        messages.sort(key=lambda m: m["ts"])
+        if limit and limit > 0:
+            messages = messages[-limit:]
+        opens = [self._phase_view(ph) for ph in self.phases if ph["status"] == "open"]
+        phase = opens[-1] if opens else None
+        say_channels = [c["name"] for c in visible_channels if c["can_speak"]]
+        default_channel = None
+        if say_channels:
+            if not alive:
+                default_channel = "dead" if "dead" in say_channels else say_channels[0]
+            elif phase is not None and phase["kind"] == "night":
+                faction = [c["name"] for c in visible_channels if c["can_speak"] and c["kind"] == "faction"]
+                private = [c["name"] for c in visible_channels if c["can_speak"] and c["kind"] == "private"]
+                preferred = faction or private or (["public"] if "public" in say_channels else say_channels)
+                default_channel = preferred[0]
+            elif "public" in say_channels:
+                default_channel = "public"
+            else:
+                default_channel = say_channels[0]
+        open_now = phase is not None and not phase.get("expired", False)
+        return {
+            "game_id": self.id,
+            "pack": self.pack,
+            "state": self.state,
+            "you": {"name": player, "alive": alive, "role": p["role"], "properties": copy.deepcopy(p["properties"])},
+            "players": [{"name": n, "alive": q["alive"], "ai": n in self.seats} for n, q in self.players.items()],
+            "alive_players": [n for n, q in self.players.items() if q["alive"]],
+            "dead_players": [n for n, q in self.players.items() if not q["alive"]],
+            "channels": visible_channels,
+            "messages": messages,
+            "phase": phase,
+            "open_phases": opens,
+            "legal": {
+                "say_channels": say_channels,
+                "default_say_channel": default_channel,
+                "whisper_targets": [n for n, q in self.players.items() if q["alive"] and n != player] if alive else [],
+                "can_act": alive and open_now,
+                "can_vote": alive and open_now,
+            },
+        }
+
+    def note(self, kind: str, **data) -> dict:
+        """Append a custom audit event (used by the bot runtime)."""
+        return self._event(kind, **data)
 
     # ----------------------------------------------------------- setup / flow
     def assign_roles(self, assignments: dict, initial_props=None) -> dict:
@@ -526,6 +653,7 @@ class Game:
             "players": self.players,
             "channels": self.channels,
             "phases": self.phases,
+            "seats": self.seats,
             "log": self.log,
             "seq": self._seq,
         }
@@ -542,6 +670,7 @@ class Game:
         g.players = data["players"]
         g.channels = data["channels"]
         g.phases = data.get("phases", [])
+        g.seats = data.get("seats", {})
         g.log = data.get("log", [])
         g._seq = data.get("seq", len(g.log))
         return g

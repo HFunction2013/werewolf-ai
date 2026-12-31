@@ -5,22 +5,26 @@
 - 引擎（`werewolf/`）只做“牌桌”：玩家、玩家属性（property）、频道、计时阶段、加权投票、日志。**不写死任何角色、技能或胜负条件。**
 - 规则包（`packs/`）是纯 Markdown：`pack.md` 写流程与胜负，`roles/*.md` 每个角色一张自然语言卡。
 - AI 法官通过 MCP 工具读规则、分配身份、开计时阶段、收发频道消息、改属性、计票、结算。**加角色 / 改规则 = 写一段话**，不用改代码。
+- **AI 玩家**：把玩家配置成 AI 座位（`ai_seat_set`），服务端按该玩家的安全视角拼好提示词，调用大模型（OpenAI 兼容接口）或交给你扮演，把它回的 JSON 落地成发言 / 私聊 / 行动 / 投票，同样受阶段截止时间约束。
 
 ```
 packs/classic/pack.md            ← 规则（人类语言）
 packs/classic/roles/女巫.md       ← 角色卡（人类语言，含“## 初始属性”）
-werewolf/server.py               ← MCP stdio 服务（31 个工具，零第三方依赖）
-werewolf/engine.py               ← 通用牌桌：属性 / 频道 / 计时 / 投票
+werewolf/server.py               ← MCP stdio 服务（40 个工具，零第三方依赖）
+werewolf/engine.py               ← 通用牌桌：属性 / 频道 / 计时 / 投票 / AI 座位
+werewolf/bots.py · llm.py        ← AI 玩家：视角→提示词→大脑(llm/prompt/replay)→校验落地
 demo/demo_game.py                ← 脚本化 AI 法官打完整一局（7 人，含自然语言新增角色）
+demo/demo_ai_players.py          ← 7 名 AI 玩家整局（本地桩模型 + prompt 大脑 + 超时 + 并发）
 ```
 
 ## 快速开始
 
 ```bash
 cd werewolf-ai
-python3 demo/demo_game.py        # 看一局完整演示（含自然语言新增角色、超时拒绝、加权投票）
-python3 tests/test_engine.py && python3 tests/test_protocol.py   # 19 个测试
-python3 -m werewolf.server       # 以 MCP stdio 服务方式启动（一般由 AI 客户端拉起）
+python3 demo/demo_game.py          # 纯法官演示（含自然语言新增角色、超时拒绝、加权投票）
+python3 demo/demo_ai_players.py    # AI 玩家演示（llm 大脑走本地桩模型 + prompt 大脑 + 超时作废）
+python3 -m unittest discover -s tests -p "test_*.py"   # 48 个测试（stdlib，无依赖）
+python3 -m werewolf.server         # 以 MCP stdio 服务方式启动（一般由 AI 客户端拉起）
 ```
 
 接入任何支持 MCP 的 AI 客户端（Claude Desktop / 豆包工作台 / 其它 Agent），配置：
@@ -31,11 +35,18 @@ python3 -m werewolf.server       # 以 MCP stdio 服务方式启动（一般由 
     "werewolf": {
       "command": "python3",
       "args": ["-m", "werewolf.server"],
-      "env": { "WEREWOLF_HOME": "/绝对路径/werewolf-ai" }
+      "env": {
+        "WEREWOLF_HOME": "/绝对路径/werewolf-ai",
+        "WEREWOLF_LLM_BASE_URL": "https://api.deepseek.com/v1",
+        "WEREWOLF_LLM_API_KEY": "sk-...",
+        "WEREWOLF_LLM_MODEL": "deepseek-chat"
+      }
     }
   }
 }
 ```
+
+`WEREWOLF_LLM_*` 只在用 `brain="llm"` 的 AI 玩家时需要（OpenAI / DeepSeek / 火山方舟豆包 / Ollama / 任意兼容网关都行），不配则用 `prompt` / `replay` 大脑。
 
 启动后把 [`docs/judge_prompt.md`](docs/judge_prompt.md) 的内容作为系统提示词交给 AI，它就成了法官。
 
@@ -123,7 +134,27 @@ prop_modify(player="小红", key="vote_weight", op="add", value=1)
 
 引擎不判断胜负：`player_kill` / `player_revive` 只改存活并维护 `dead` 频道，`end_game(winner, reason)` 结束。是否满足狼人胜 / 好人胜，由法官按 `pack.md` 的文字判断。
 
-## MCP 工具（31 个）
+### 7. AI 玩家（AI seat）
+
+角色逻辑全在角色卡里，所以 AI 玩家只需要「看到该看的 → 想 → 用 JSON 回话」：
+
+```jsonc
+{
+  "say": [{"channel": "wolf", "text": "我建议刀阿强。"}, "我是好人，先听大家说。"],
+  "whisper": {"to": "小丽", "text": "你信我吗？"},
+  "act": {"text": "击杀阿强", "target": "阿强"},
+  "vote": {"target": "老王"}
+}
+```
+
+- **座位**：`ai_seat_set(game_id, player, brain="llm|prompt|replay", persona="激进冲锋，第一晚就敢定刀", ...)`；`ai_seat_set_many` 一次把所有人配成 AI（`personas` 逐人写性格）。
+- **三种大脑**：`llm` 服务端调用 OpenAI 兼容 `/chat/completions` 自动落地；`prompt` 不调模型，`bot_prompt` 把提示词交给你（宿主 AI）扮演，`bot_apply` 提交；`replay` 按预设队列吐回复（离线演示 / 测试）。
+- **安全视角**：`bot_view(player)` 只含该玩家自己的身份与属性、它可见的频道与消息、存活名单、阶段倒计时；没有 `judge` 频道、他人私有频道、他人属性。
+- **一个调用驱动一个阶段**：`phase_open` 之后 `bot_run_phase(game_id, phase_id, players=[本阶段该行动的 AI 玩家])` —— 模型调用**并发**、落地**串行**，每个座位的时间预算 = `min(timeout_s, 阶段剩余 − 0.15s)`。
+- **超时即无动作**：模型没在预算内回 → `status="TIMEOUT"`；回了但已过截止 → 整条回复作废（`LATE_REPLY`）；阶段已截止才调用 → `PHASE_EXPIRED`（连模型都不调）。法官照角色卡「超时」条款处理。
+- 详见 [`docs/ai_players.md`](docs/ai_players.md)。
+
+## MCP 工具（40 个）
 
 | 分组 | 工具 |
 | --- | --- |
@@ -134,6 +165,7 @@ prop_modify(player="小红", key="vote_weight", op="add", value=1)
 | 属性 | `prop_set` `prop_modify` `prop_get` `prop_history` |
 | 投票 | `vote_cast` `vote_tally` |
 | 生死与审计 | `player_kill` `player_revive` `journal` |
+| AI 玩家 | `ai_seat_set` `ai_seat_set_many` `ai_seat_list` `ai_seat_remove` `bot_view` `bot_prompt` `bot_think` `bot_apply` `bot_run_phase` |
 
 参数、返回值与错误码见 [`docs/mcp.md`](docs/mcp.md)。
 
@@ -141,16 +173,18 @@ prop_modify(player="小红", key="vote_weight", op="add", value=1)
 
 ```
 werewolf-ai/
-├── werewolf/            # engine.py 牌桌 / packs.py 规则包 / server.py MCP 服务 / errors.py
+├── werewolf/            # engine.py 牌桌 / packs.py 规则包 / bots.py + llm.py AI 玩家 / server.py MCP 服务 / errors.py
 ├── packs/classic/       # 经典规则包：pack.md + roles/{狼人,预言家,女巫,猎人,村民}.md
 ├── docs/judge_prompt.md # AI 法官系统提示词模板
 ├── docs/mcp.md          # 工具参考
-├── demo/                # MCP 客户端 + 整局演示
-└── tests/               # 引擎单测 + MCP 协议端到端测试（stdlib unittest，无依赖）
+├── docs/ai_players.md   # AI 玩家：大脑 / 提示词 / 回复协议 / 超时 / 接入真实模型
+├── demo/                # MCP 客户端 + 纯法官演示 + AI 玩家演示
+└── tests/               # 引擎单测 + AI 玩家测试 + MCP 协议端到端测试（stdlib unittest，无依赖）
 ```
 
 ## 说明与边界
 
-- 对局状态保存在 MCP 服务进程内存里；重启即失，需要留存请 `save_game`，之后 `load_game`。
+- 对局状态保存在 MCP 服务进程内存里；重启即失，需要留存请 `save_game`，之后 `load_game`（AI 座位配置与预设回复队列一并存档，API Key 不落盘）。
 - 引擎只拒绝“越权/超时/状态不对”的操作，不做任何规则推理——**判决权 100% 在法官（AI）手里**，这是“自然语言改规则”的前提。
-- 最小测试环境：Python 3.10+，纯标准库。
+- 最小测试环境：Python 3.10+，纯标准库。CI 覆盖 Ubuntu / Windows / macOS。
+- License: [MIT](LICENSE)。

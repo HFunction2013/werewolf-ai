@@ -91,6 +91,53 @@ class ProtocolTest(unittest.TestCase):
         loaded = self.c.call("load_game", path="t1.json")
         self.assertEqual(loaded["state"], "ended")
 
+    def test_ai_seat_tools_over_mcp(self):
+        names = {t["name"] for t in self.c.request("tools/list")["tools"]}
+        self.assertGreaterEqual(len(names), 40)
+        for expected in ("ai_seat_set", "ai_seat_set_many", "ai_seat_list", "ai_seat_remove", "bot_view", "bot_prompt", "bot_think", "bot_apply", "bot_run_phase"):
+            self.assertIn(expected, names)
+        players = ["P1", "P2", "P3", "P4", "P5", "P6"]
+        self.c.call("game_create", pack="classic", players=players, game_id="ai1")
+        self.c.call("assign_roles", game_id="ai1", assignments={"P1": "狼人", "P2": "狼人", "P3": "预言家", "P4": "女巫", "P5": "村民", "P6": "村民"})
+        self.c.call("game_start", game_id="ai1")
+        self.c.call("channel_create", game_id="ai1", name="wolf", kind="faction", members=["P1", "P2"])
+        self.c.call("ai_seat_set_many", game_id="ai1", players=["P1", "P2"], persona="激进", personas={"P1": "带头冲锋"})
+        self.c.call(
+            "ai_seat_set",
+            game_id="ai1",
+            player="P1",
+            brain="replay",
+            persona="带头冲锋",
+            replies=[{"say": [{"channel": "wolf", "text": "刀 P5"}], "act": {"text": "击杀 P5", "target": "P5"}}],
+        )
+        self.c.call("ai_seat_set", game_id="ai1", player="P2", brain="replay", replies=[{"say": [{"channel": "wolf", "text": "同意"}]}])
+        self.c.call("ai_seat_set", game_id="ai1", player="P5", brain="prompt", persona="谨慎")
+        self.assertEqual(len(self.c.call("ai_seat_list", game_id="ai1")["seats"]), 3)
+        ph = self.c.call("phase_open", game_id="ai1", name="第1夜·狼人行动", duration_s=5, kind="night")
+        out = self.c.call("bot_run_phase", game_id="ai1", phase_id=ph["phase_id"])
+        self.assertEqual(out["results"]["P1"]["status"], "ok")
+        self.assertEqual(out["results"]["P2"]["status"], "ok")
+        self.assertEqual(out["results"]["P5"]["status"], "prompt")
+        self.assertIn("第1夜·狼人行动", out["results"]["P5"]["user"])
+        closed = self.c.call("phase_close", game_id="ai1", phase_id=ph["phase_id"])
+        self.assertEqual(closed["acted"], ["P1"])
+        # 村民视角看不到狼人频道与别人的属性
+        view = self.c.call("bot_view", game_id="ai1", player="P5")
+        self.assertNotIn("wolf", [c["name"] for c in view["channels"]])
+        self.assertNotIn("解药", json.dumps(view, ensure_ascii=False))
+        # prompt 大脑：宿主拿到提示词，用 bot_apply 以玩家身份落地
+        pv = self.c.call("bot_prompt", game_id="ai1", player="P5")
+        self.assertIn("P5", pv["system"])
+        vote_phase = self.c.call("phase_open", game_id="ai1", name="第1天·投票", duration_s=5, kind="vote")
+        res = self.c.call("bot_apply", game_id="ai1", player="P5", reply={"vote": {"target": "P1"}})
+        self.assertEqual(res["applied"][0]["op"], "vote")
+        self.assertEqual(self.c.call("vote_tally", game_id="ai1", phase_id=vote_phase["phase_id"])["counts"], {"P1": 1})
+        self.c.call("phase_close", game_id="ai1", phase_id=vote_phase["phase_id"])
+        self.assertTrue(self.c.call("ai_seat_remove", game_id="ai1", player="P5")["removed"])
+        with self.assertRaises(ToolError) as cm:
+            self.c.call("bot_think", game_id="ai1", player="P5")
+        self.assertEqual(cm.exception.code, "NO_SEAT")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
