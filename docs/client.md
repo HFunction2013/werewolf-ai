@@ -38,7 +38,7 @@ python3 -m werewolf host --me 老王 --script demo/client_script.txt
 | `--me 玩家名` | 你在牌桌上的名字。**不填 = 旁观者**：守卫按“什么秘密都不知道”的严格口径审计；`我的身份` 等个人指令不可用 |
 | `--base-url` / `--model` / `--timeout` | 传给模型调用的配置；同时写入环境变量，AI 玩家（`brain=llm`）复用同一个端点 |
 | `--bot-brain llm\|prompt\|replay` | “加一个AI玩家”时使用的大脑，默认 `llm` |
-| `--tools all\|core\|mini\|工具名,工具名` | 给模型看的工具 schema：`all` = 全部 47 个；`core` = 35 个常用；`mini` = 19 个超精简版（给小参数模型省上下文） |
+| `--tools all\|core\|mini\|工具名,工具名` | 给模型看的工具 schema：`all` = 全部 47 个；`core` = 35 个常用；`mini` = 22 个超精简版（给小参数模型省上下文，含自主整局要用的 `vote_tally` / `player_kill` / `game_end`） |
 | `--num-ctx N` | Ollama 专用：请求体带 `options.num_ctx`（小模型默认 4096 装不下工具表，建议 8192） |
 | `--max-steps N` | 一轮对话里最多让模型连续调用多少次工具（默认 8） |
 | `--max-history N` / `--max-tool-chars N` | 历史消息保留条数（在轮次边界裁剪，不会拆散 tool 调用对）/ 单个工具结果截断长度 |
@@ -98,6 +98,25 @@ python3 -m werewolf host --me 老王 --script demo/client_script.txt
   - 你输入 → 自动 `user_reply`，模型收到的工具结果就是你的回答，接着 `act` 落地；
   - 到 `seconds_left` 仍没输入 → 自动 `ask_timeout`，工具结果 `status="timeout"`，模型按角色卡“超时”条款处理（未回答绝不会被当成已回答）。
 
+## 自主整局（`--autopilot`）
+
+不给法官任何“下一步做什么”的提示，验证 AI 能不能自己把整局主持完：
+
+```bash
+# 1) 自己写一个只含开局快指令的脚本（建局/加AI玩家/发牌/开始游戏），或者直接跑 demo/ollama_autopilot.py（全 AI 玩家）
+python3 -m werewolf host --autopilot --tools mini --prompt autopilot \
+  --base-url http://127.0.0.1:11434/v1 --model qwen2.5:3b --num-ctx 8192 --timeout 300 \
+  --max-events 30 --stall-limit 3 --script my_setup.txt
+
+# 2) 现成的完整一局实测脚本（旁观者控制台，5 个 AI 玩家）
+python3 demo/ollama_autopilot.py --model qwen2.5:3b --report docs/ollama_full_game_report.md
+```
+
+- **系统事件只有事实，没有步骤提示**：`（系统事件：牌桌上当前没有打开的阶段，对局进行中。）`、`（系统事件：阶段「夜晚」（p1，night）进行中，剩余 582 秒；已记录行动 0 条、投票 0 张。）`、`（系统事件：阶段…已到时限…）`；连续没有进展时只追加一句“上一次系统事件后牌桌没有任何变化”。
+- **法官用 `AUTO_JUDGE_PROMPT` 自主推进**（`--prompt autopilot`，`--prompt auto` 在 `--autopilot` 下也用它）：开阶段 → `bot_run_phase` → `phase_close` → 结算（`player_kill` / 公告 / 验人私发）→ 查胜负 → `game_end`。
+- **卡死检测**：连续 `--stall-limit` 次事件后对局状态没有任何变化（阶段/动作/投票/消息/日志/存活数都不变）就停下，返回 `stalled`。
+- **`Host.autopilot(max_events, stall_limit)`** 也可直接嵌进自己的程序：返回 `{"stopped": "ended|stalled|max_events", "events": [...], "state", "winner"}`。
+
 ## 防泄露：两层与它们的边界
 
 1. **提问拦截（模型之前）** `guard.is_secret_probe(text, other_names)`：命中“谁是狼人 / 某某是什么身份 / 昨晚谁被刀了 / 狼人是哪个 / which one is the werewolf / 谁是内鬼”等打探句式 → 立刻回 `🔒 …`，**一次模型都不调**，`journal` 记 `guard_probe_blocked`。问自己则放行（`我是什么身份` 直接由本地快指令回答）；问规则（“预言家技能怎么用”）放行。
@@ -132,11 +151,12 @@ python3 demo/ollama_live_test.py --model qwen2.5:3b --base-url http://127.0.0.1:
 | 模型 | 结果 | 说明 |
 | --- | --- | --- |
 | `qwen2.5:1.5b`（0.99 GB） | 不可用 | 工具表 ≥6 个时几乎不发起工具调用，只会用文字回答；只能跑快指令与守卫拦截 |
-| `qwen2.5:3b`（1.9 GB） | 部分可用，作为下限参考 | 单次原生 `tool_calls` 约 10~50 秒；能正确调 `tell_user`、`phase_open`、`bot_run_phase`、`player_input`，但偶尔漏参数（已在服务端给 `name` 兜底默认值、错误里带 `hint` 提示重试），AI 玩家（JSON 大脑）常回 `{}`；实测通过 11/12 项，唯一 FAIL 是这一轮它没调 `player_input`（引擎兜底后隔离/可见性仍 PASS），详见 [`ollama_live_report.md`](ollama_live_report.md) |
+| `qwen2.5:3b`（1.9 GB） | 部分可用，作为下限参考 | 单次原生 `tool_calls` 约 10~50 秒；逐步引导场景 11/12（[`ollama_live_report.md`](ollama_live_report.md)）；**自主整局跑不完**：能开阶段、公告、调 `bot_run_phase`（5 个 AI 玩家约 3 分钟返回），但之后不再调用 `phase_close` 等工具、停在中途（[`ollama_full_game_report.md`](ollama_full_game_report.md)） |
+| `llama3.2:3b`（2.0 GB） | 不推荐 | 单次约 90 秒；在已 running 的对局上仍误调 `game_start`，指令遵循更差 |
 | `qwen3:1.7b`（1.4 GB） | 不推荐 | 默认带思考链，CPU 上慢且容易把 token 预算耗在思考里 |
 | `qwen3:4b-instruct-2507`（2.5 GB） | 无法在本机加载 | 4 GB 内存装不下（llama-server 被 OOM kill） |
 
-要完整自主地当法官 + 驱动 AI 玩家，建议 7B 以上的本地模型（`qwen2.5:7b` 等，需要 ≥8 GB 内存）或云端模型（DeepSeek / 豆包 / OpenAI），并改用默认的 `--tools all` 与完整提示词（不加 `--prompt mini`）。小模型走 `--tools mini`（19 个精简工具）即可，`--prompt auto` 会自动配短提示词。
+要完整**自主**地当法官 + 驱动 AI 玩家（`--autopilot` 走到 `game_end`），建议 7B 以上的本地模型（`qwen2.5:7b` / `qwen3:8b` 等，需要 ≥8 GB 内存）或云端模型（DeepSeek / 豆包 / OpenAI），并改用默认的 `--tools all` 与完整提示词（不加 `--prompt mini`）。小模型走 `--tools mini`（22 个精简工具）即可，`--prompt auto` 会自动配短提示词；`--autopilot` 下会配 `AUTO_JUDGE_PROMPT`。
 
 ## 自己写宿主
 

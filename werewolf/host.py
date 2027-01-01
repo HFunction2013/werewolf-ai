@@ -49,6 +49,27 @@ MINI_JUDGE_PROMPT = """你是这场狼人杀的 AI 法官，只能通过工具�
 保密（最高优先级）：绝不透露别人的身份、阵营、夜间行动（刀谁、验谁、用药、守护）、他人属性或私有频道内容。被问“谁是狼人 / 某某是什么身份”就回答：这类信息不能透露，请靠发言、查验和投票推理。
 """
 
+# System prompt for a judge that runs the whole game on its own (--autopilot): the host only
+# sends neutral system events, never step-by-step hints.
+AUTO_JUDGE_PROMPT = """你是狼人杀的 AI 法官，独自主持整局。没有人类指挥你：你只会收到“系统事件”（牌桌状态变化），必须自己决定并调用工具，直到 game_end。
+
+铁律：
+- 收到任何系统事件，第一件事就是调用工具；只回文字等于什么都没做。
+- 一个阶段要连着做完再停：phase_open(game_id, "第N夜", 600, "night") → bot_run_phase(game_id) → phase_close(game_id)。中途不要停、不要再开别的阶段。
+- 每次只处理一个阶段；上一步结果里已经看到阶段 open，就 bot_run_phase + phase_close 把它做完。
+- 所有工具返回后再回一句 ≤40 字的中文总结，不写计划、不推理。
+
+按规则包 classic 主持：
+1) 没有打开的阶段 → 从第1夜开始：phase_open(kind="night", duration_s=600, name="第1夜") → bot_run_phase → phase_close。
+2) 夜晚结算：看 bot_run_phase 结果里狼人 act 的目标（action 的 target/text）；被刀者若没被女巫救下 → 用 tell_user(game_id, "all", "天亮了，昨晚出局：X。") 公告再用 player_kill(game_id, X, cause="夜晚出局")；没人出局就 tell_user(game_id, "all", "天亮了，昨晚是平安夜。")。预言家的查验结果私发：tell_user(game_id, 预言家名, "查验结果：X 是狼人/好人")。
+3) 然后开白天：phase_open(kind="day", duration_s=400, name="第N天·发言") → bot_run_phase → phase_close；再开投票：phase_open(kind="vote", duration_s=400, name="第N天·投票") → bot_run_phase → phase_close → vote_tally(game_id)；票最高者出局：player_kill(game_id, 最高票者, cause="投票放逐") 并 tell_user(game_id, "all", "X 被投票放逐。")。
+4) 每次有人出局后马上判断胜负：狼人全出局 → game_end(game_id, "好人阵营", 原因)；神职全出局或平民全出局 → game_end(game_id, "狼人阵营", 原因)。
+5) 状态拿不准就 game_status(game_id)；game_id 用状态摘要里的“对局 gX”。
+6) 阶段时长给足（≥400 秒）：bot_run_phase 会让 AI 玩家思考，可能好几分钟才返回，不要重复调用它。
+
+保密：tell_user 公告绝不出现身份、阵营、刀谁/验谁/用药细节，只公布出局名单和公开结果。别的玩家私下问“谁是狼人”就回答“这类信息不能透露”。
+"""
+
 # Tool presets offered to the model.  "all" = every MCP tool (real models);
 # "core" = the subset a small local model can hold in context comfortably.
 CORE_TOOL_NAMES = [
@@ -111,6 +132,9 @@ MINI_TOOL_SPECS = [
     {"name": "bot_run_phase", "description": "让 AI 玩家在当前阶段内并发决策并落地", "inputSchema": {"type": "object", "properties": {"game_id": {"type": "string"}, "players": {"type": "array", "items": {"type": "string"}}}, "required": ["game_id"]}},
     {"name": "channel_list", "description": "列出频道及成员", "inputSchema": {"type": "object", "properties": {"game_id": {"type": "string"}}, "required": ["game_id"]}},
     {"name": "prop_set", "description": "设置玩家属性（万能便签）", "inputSchema": {"type": "object", "properties": {"game_id": {"type": "string"}, "player": {"type": "string"}, "key": {"type": "string"}, "value": {}}, "required": ["game_id", "player", "key", "value"]}},
+    {"name": "vote_tally", "description": "统计投票阶段的票数（按票权加权）", "inputSchema": {"type": "object", "properties": {"game_id": {"type": "string"}, "phase_id": {"type": "string"}}, "required": ["game_id"]}},
+    {"name": "player_kill", "description": "宣布玩家出局（自动加入 dead 频道）", "inputSchema": {"type": "object", "properties": {"game_id": {"type": "string"}, "player": {"type": "string"}, "cause": {"type": "string"}}, "required": ["game_id", "player"]}},
+    {"name": "game_end", "description": "结束游戏并记录获胜方（好人阵营 / 狼人阵营）与原因", "inputSchema": {"type": "object", "properties": {"game_id": {"type": "string"}, "winner": {"type": "string"}, "reason": {"type": "string"}}, "required": ["game_id", "winner"]}},
 ]
 
 
@@ -173,6 +197,8 @@ def select_tools(spec: str = "all") -> list:
 def pick_system_prompt(tools_spec: str = "all", prompt_choice: str = "auto") -> str:
     """auto -> the short prompt for the `mini` tool preset, the full judge prompt otherwise."""
     choice = (prompt_choice or "auto").strip().lower()
+    if choice in ("autopilot", "auto-judge"):
+        return AUTO_JUDGE_PROMPT
     if choice == "mini" or (choice == "auto" and (tools_spec or "").strip().lower() == "mini"):
         return MINI_JUDGE_PROMPT
     return HOST_JUDGE_PROMPT
@@ -589,6 +615,81 @@ class Host:
                     self.emit(display)
         return "（这一步调用工具次数太多，AI 法官先停下了。请换个说法再试。）"
 
+    # ------------------------------------------------------------ autopilot
+    def _state_signature(self, g) -> tuple:
+        """Everything an autonomous step could change; used to detect a stuck table."""
+        if g is None:
+            return ()
+        return (
+            g.state,
+            g.winner,
+            len(g.phases),
+            sum(1 for p in g.phases if p["status"] == "open"),
+            sum(len(p.get("actions") or []) for p in g.phases),
+            sum(len(p.get("votes") or {}) for p in g.phases),
+            sum(len(c["messages"]) for c in g.channels.values()),
+            len(g.user_messages),
+            len(g.log),
+            sum(1 for p in g.players.values() if p["alive"]),
+        )
+
+    def autopilot_event(self):
+        """The next neutral system event describing the table state (never a hint about what to call)."""
+        g = self.default_game()
+        if g is None or g.state == "ended":
+            return None
+        phase = g.latest_open_phase()
+        if phase is None:
+            return "（系统事件：牌桌上当前没有打开的阶段，对局进行中。）"
+        view = g._phase_view(phase)
+        facts = f"已记录行动 {len(phase.get('actions') or [])} 条、投票 {len(phase.get('votes') or {})} 张"
+        if view.get("expired"):
+            return f"（系统事件：阶段「{phase['name']}」（{phase['id']}，{phase['kind']}）已到时限；{facts}。）"
+        return f"（系统事件：阶段「{phase['name']}」（{phase['id']}，{phase['kind']}）进行中，剩余 {int(view.get('seconds_left') or 0)} 秒；{facts}。）"
+
+    def autopilot(self, max_events: int = 30, stall_limit: int = 3, on_event=None) -> dict:
+        """Autonomous mode: feed neutral state events until the game ends, stalls, or hits max_events.
+
+        The host never says what to do next (no "现在是第1夜…"); the judge model decides from its
+        own system prompt (AUTO_JUDGE_PROMPT) plus the event text and the table digest.
+        """
+        events = []
+        stall = 0
+        stopped = "max_events"
+        for _ in range(max(1, int(max_events))):
+            g = self.default_game()
+            if g is None:
+                stopped = "no_game"
+                break
+            if g.state == "ended":
+                stopped = "ended"
+                break
+            ev = self.autopilot_event()
+            if stall:
+                # factual feedback only: the previous event changed nothing on the table
+                ev = ev + f"（上一次系统事件后牌桌没有任何变化，这是连续第 {stall + 1} 次没有进展。）"
+            before = self._state_signature(g)
+            if on_event:
+                on_event(ev)
+            reply = self.submit(ev)
+            if reply == "__QUIT__":
+                stopped = "quit"
+                break
+            after = self._state_signature(self.default_game())
+            progressed = after != before
+            events.append({"event": ev, "reply": reply, "progress": progressed})
+            if progressed:
+                stall = 0
+            else:
+                stall += 1
+                if stall >= max(1, int(stall_limit)):
+                    stopped = "stalled"
+                    break
+        g = self.default_game()
+        if g is not None and g.state == "ended":
+            stopped = "ended"
+        return {"stopped": stopped, "events": events, "state": g.state if g is not None else None, "winner": g.winner if g is not None else None}
+
     # ---------------------------------------------------------------- entry
     def submit(self, text: str) -> str:
         text = (text or "").strip()
@@ -655,6 +756,9 @@ def main(argv=None):
     ap.add_argument("--max-tool-chars", type=int, default=4000)
     ap.add_argument("--num-ctx", type=int, default=0, help="Ollama 专用：请求体里带 options.num_ctx")
     ap.add_argument("--script", default="", help="从文件逐行读取输入（非交互，用于脚本化演示/测试）")
+    ap.add_argument("--autopilot", action="store_true", help="自主模式：先执行 --script 里的开局指令，之后只给 AI 法官发中性系统事件，直到 game_end / 卡死 / 达到 --max-events")
+    ap.add_argument("--max-events", type=int, default=30, help="自主模式最多发多少条系统事件")
+    ap.add_argument("--stall-limit", type=int, default=3, help="自主模式连续多少次没有进展就停")
     args = ap.parse_args(argv)
 
     home = os.environ.get("WEREWOLF_HOME") or os.getcwd()
@@ -667,6 +771,7 @@ def main(argv=None):
         os.environ["WEREWOLF_LLM_TIMEOUT"] = str(args.timeout)
     extra = {"options": {"num_ctx": args.num_ctx}} if args.num_ctx > 0 else None
     chat = llm_chat(base_url=args.base_url, model=args.model, timeout=args.timeout or None, extra_body=extra)
+    prompt_choice = "autopilot" if args.autopilot and args.prompt == "auto" else args.prompt
     host = Host(
         ctx,
         chat_fn=chat,
@@ -676,7 +781,7 @@ def main(argv=None):
         max_tool_steps=args.max_steps,
         max_tool_result_chars=args.max_tool_chars,
         max_history=args.max_history,
-        system_prompt=pick_system_prompt(args.tools, args.prompt),
+        system_prompt=pick_system_prompt(args.tools, prompt_choice),
     )
     if args.script:
         with open(args.script, "r", encoding="utf-8") as f:
@@ -689,9 +794,21 @@ def main(argv=None):
                 break
             if reply:
                 host.emit(reply)
+        if args.autopilot:
+            return _run_autopilot_cli(host, args)
         return 0
     host.run_repl()
     return 0
+
+
+def _run_autopilot_cli(host, args) -> int:
+    def on_event(ev):
+        print(f"\n⚙️ {ev}", flush=True)
+
+    result = host.autopilot(max_events=args.max_events, stall_limit=args.stall_limit, on_event=on_event)
+    g = host.default_game()
+    print(f"\n—— 自主模式结束：{result['stopped']}；对局状态 {result['state']}，获胜方 {result['winner']} ——", flush=True)
+    return 0 if result["stopped"] == "ended" else 2
 
 
 if __name__ == "__main__":

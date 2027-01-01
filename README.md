@@ -7,6 +7,7 @@
 - AI 法官通过 MCP 工具读规则、分配身份、开计时阶段、收发频道消息、改属性、计票、结算。**加角色 / 改规则 = 写一段话**，不用改代码。
 - **AI 玩家**：把玩家配置成 AI 座位（`ai_seat_set`），服务端按该玩家的安全视角拼好提示词，调用大模型（OpenAI 兼容接口）或交给你扮演，把它回的 JSON 落地成发言 / 私聊 / 行动 / 投票，同样受阶段截止时间约束。
 - **控制台客户端**：`python3 -m werewolf host` 直接说人话——“加一个AI玩家 老王”“开始游戏”“今晚就刀小芳”；本地快指令、AI 法官（function calling）、防泄露守卫三层协作，玩家的话自动进正确频道（夜里狼人的话自动发给所有狼）。
+- **自主整局**：`--autopilot` 模式下宿主不再逐步提示，只发中性系统事件（没有打开的阶段 / 阶段到时限），AI 法官按 `AUTO_JUDGE_PROMPT` 自行开阶段、驱动 AI 玩家、结算出局与投票，直到 `game_end`。
 
 ```
 packs/classic/pack.md            ← 规则（人类语言）
@@ -18,6 +19,7 @@ werewolf/host.py · guard.py      ← 控制台宿主：本地快指令 + AI 法
 demo/demo_game.py                ← 脚本化 AI 法官打完整一局（7 人，含自然语言新增角色）
 demo/demo_ai_players.py          ← 7 名 AI 玩家整局（本地桩模型 + prompt 大脑 + 超时 + 并发）
 demo/ollama_live_test.py         ← 用本机 Ollama 真模型跑一遍宿主 + AI 玩家 + 防泄露（实测脚本）
+demo/ollama_autopilot.py         ← 自主整局：零人工提示，系统事件驱动 AI 法官打完整局（Ollama 实测脚本）
 ```
 
 ## 快速开始
@@ -26,10 +28,12 @@ demo/ollama_live_test.py         ← 用本机 Ollama 真模型跑一遍宿主 +
 cd werewolf-ai
 python3 demo/demo_game.py          # 纯法官演示（含自然语言新增角色、超时拒绝、加权投票）
 python3 demo/demo_ai_players.py    # AI 玩家演示（llm 大脑走本地桩模型 + prompt 大脑 + 超时作废）
-python3 -m unittest discover -s tests -p "test_*.py"   # 96 个测试（stdlib，无依赖）
+python3 -m unittest discover -s tests -p "test_*.py"   # 102 个测试（stdlib，无依赖）
 python3 -m werewolf.server         # 以 MCP stdio 服务方式启动（一般由 AI 客户端拉起）
 python3 -m werewolf host --me 老王 --base-url http://127.0.0.1:11434/v1 --model qwen2.5:3b --tools mini --num-ctx 8192   # 控制台客户端（接 Ollama / 任意 OpenAI 兼容接口）
 python3 -m werewolf host --me 老王 --script demo/client_script.txt   # 无模型的脚本化演示
+python3 -m werewolf host --autopilot --script demo/client_script.txt  # 自主模式：脚本里的快指令负责开局，之后只发系统事件让 AI 法官自主推进
+python3 demo/ollama_autopilot.py --model qwen2.5:3b --report docs/ollama_full_game_report.md  # 全 AI 玩家、零人工提示的完整一局实测
 ```
 
 接入任何支持 MCP 的 AI 客户端（Claude Desktop / 豆包工作台 / 其它 Agent），配置：
@@ -192,8 +196,9 @@ werewolf-ai/
 ├── docs/mcp.md          # 工具参考
 ├── docs/ai_players.md   # AI 玩家：大脑 / 提示词 / 回复协议 / 超时 / 接入真实模型
 ├── docs/client.md       # 控制台客户端：快指令 / 输入路由 / tell_user·ask_user / 防泄露 / Ollama 实测
-├── docs/ollama_live_report.md  # 本机 Ollama 实测记录
-├── demo/                # MCP 客户端 + 纯法官演示 + AI 玩家演示 + 控制台脚本 + Ollama 实测脚本
+├── docs/ollama_live_report.md  # 本机 Ollama 实测记录（逐步引导场景）
+├── docs/ollama_full_game_report.md  # 本机 Ollama 自主整局实测（零人工提示、系统事件驱动）
+├── demo/                # MCP 客户端 + 纯法官演示 + AI 玩家演示 + 控制台脚本 + Ollama 实测 / 自主整局脚本
 └── tests/               # 引擎单测 + AI 玩家 + 用户 I/O / 守卫 + 宿主 + MCP 协议端到端（stdlib unittest，无依赖）
 ```
 
