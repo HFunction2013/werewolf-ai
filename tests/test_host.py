@@ -296,6 +296,114 @@ class AskUserFlowTest(HostTestBase):
         self.assertIn("模型调用失败", r)
 
 
+class AutopilotTest(HostTestBase):
+    def test_events_are_neutral_state_not_step_hints(self):
+        self.make_table()
+        host, chat = self.make_host([])
+        host.game_id = "g1"
+        ev = host.autopilot_event()
+        self.assertIn("系统事件", ev)
+        self.assertIn("没有打开的阶段", ev)
+        for word in ("phase_open", "bot_run_phase", "下一步", "请开始", "现在是第"):
+            self.assertNotIn(word, ev)
+
+    def test_expired_phase_event(self):
+        import time as _time
+
+        self.make_table()
+        host, chat = self.make_host([])
+        host.game_id = "g1"
+        call_tool(self.ctx, "phase_open", {"game_id": "g1", "name": "夜晚", "duration_s": 0.05, "kind": "night"})
+        _time.sleep(0.12)
+        ev = host.autopilot_event()
+        self.assertIn("已到时限", ev)
+        self.assertIn("夜晚", ev)
+
+    def test_autopilot_drives_to_game_end(self):
+        self.make_table()
+        host, chat = self.make_host(
+            [
+                calls(tc("phase_open", {"game_id": "g1", "name": "第1夜", "duration_s": 300, "kind": "night"}, "c1"), tc("phase_close", {"game_id": "g1"}, "c2")),
+                text("第1夜结算完毕。"),
+                calls(tc("player_kill", {"game_id": "g1", "player": "老王", "cause": "夜晚出局"}, "c3"), tc("game_end", {"game_id": "g1", "winner": "好人阵营", "reason": "狼人全部出局"}, "c4")),
+                text("游戏结束。"),
+            ]
+        )
+        host.game_id = "g1"
+        seen = []
+        res = host.autopilot(max_events=5, stall_limit=3, on_event=seen.append)
+        self.assertEqual(res["stopped"], "ended")
+        self.assertEqual(res["winner"], "好人阵营")
+        self.assertEqual(len(res["events"]), 2)
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(e["progress"] for e in res["events"]))
+        self.assertEqual(self.ctx.games["g1"].state, "ended")
+        self.assertFalse(self.ctx.games["g1"].players["老王"]["alive"])
+
+    def test_autopilot_full_scripted_game_ends_without_human_hints(self):
+        """A scripted judge (no human input at all) plays night -> day -> vote -> game_end.
+
+        The host only ever sends neutral system events; every transition comes from tool calls.
+        """
+        self.make_table()
+        host, chat = self.make_host(
+            [
+                calls(
+                    tc("phase_open", {"game_id": "g1", "name": "第1夜", "duration_s": 300, "kind": "night"}, "a1"),
+                    tc("bot_run_phase", {"game_id": "g1"}, "a2"),
+                    tc("phase_close", {"game_id": "g1"}, "a3"),
+                ),
+                text("第1夜结束。"),
+                calls(
+                    tc("player_kill", {"game_id": "g1", "player": "老王", "cause": "夜晚出局"}, "b1"),
+                    tc("tell_user", {"game_id": "g1", "users": "all", "msg": "天亮了，昨晚出局：老王。"}, "b2"),
+                    tc("phase_open", {"game_id": "g1", "name": "第1天·发言", "duration_s": 300, "kind": "day"}, "b3"),
+                    tc("phase_close", {"game_id": "g1"}, "b4"),
+                ),
+                text("天亮了，老王出局。"),
+                calls(
+                    tc("phase_open", {"game_id": "g1", "name": "第1天·投票", "duration_s": 300, "kind": "vote"}, "c1"),
+                    tc("phase_close", {"game_id": "g1"}, "c2"),
+                    tc("vote_tally", {"game_id": "g1"}, "c3"),
+                ),
+                text("投票结束。"),
+                calls(tc("game_end", {"game_id": "g1", "winner": "好人阵营", "reason": "狼人全部出局"}, "d1")),
+                text("游戏结束，好人阵营获胜。"),
+            ]
+        )
+        host.game_id = "g1"
+        seen = []
+        res = host.autopilot(max_events=8, stall_limit=2, on_event=seen.append)
+        self.assertEqual(res["stopped"], "ended")
+        self.assertEqual(res["winner"], "好人阵营")
+        self.assertEqual(len(res["events"]), 4)
+        self.assertTrue(all("系统事件" in ev for ev in seen))
+        g = self.ctx.games["g1"]
+        self.assertEqual(g.state, "ended")
+        self.assertEqual([p["kind"] for p in g.phases], ["night", "day", "vote"])
+        self.assertFalse(g.players["老王"]["alive"])
+        self.assertEqual(g.user_messages[-1]["text"], "天亮了，昨晚出局：老王。")
+
+    def test_autopilot_stops_when_table_is_stuck(self):
+        self.make_table()
+        host, chat = self.make_host([text("好的"), text("好的"), text("好的")])
+        host.game_id = "g1"
+        res = host.autopilot(max_events=10, stall_limit=2)
+        self.assertEqual(res["stopped"], "stalled")
+        self.assertEqual(len(res["events"]), 2)
+        self.assertTrue(all(not e["progress"] for e in res["events"]))
+
+    def test_autopilot_prompt_and_mini_tools_cover_full_game(self):
+        from werewolf import host as host_mod
+
+        names = {t["name"] for t in host_mod.select_tools("mini")}
+        for name in ("phase_open", "phase_close", "bot_run_phase", "tell_user", "vote_tally", "player_kill", "game_end", "game_status"):
+            self.assertIn(name, names, name)
+        self.assertEqual(host_mod.pick_system_prompt("mini", "autopilot"), host_mod.AUTO_JUDGE_PROMPT)
+        self.assertIn("game_end", host_mod.AUTO_JUDGE_PROMPT)
+        self.assertIn("保密", host_mod.AUTO_JUDGE_PROMPT)
+
+
 class ToolLoopTest(HostTestBase):
     def test_errors_are_returned_to_model_instead_of_crashing(self):
         self.make_table()
