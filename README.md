@@ -6,15 +6,18 @@
 - 规则包（`packs/`）是纯 Markdown：`pack.md` 写流程与胜负，`roles/*.md` 每个角色一张自然语言卡。
 - AI 法官通过 MCP 工具读规则、分配身份、开计时阶段、收发频道消息、改属性、计票、结算。**加角色 / 改规则 = 写一段话**，不用改代码。
 - **AI 玩家**：把玩家配置成 AI 座位（`ai_seat_set`），服务端按该玩家的安全视角拼好提示词，调用大模型（OpenAI 兼容接口）或交给你扮演，把它回的 JSON 落地成发言 / 私聊 / 行动 / 投票，同样受阶段截止时间约束。
+- **控制台客户端**：`python3 -m werewolf host` 直接说人话——“加一个AI玩家 老王”“开始游戏”“今晚就刀小芳”；本地快指令、AI 法官（function calling）、防泄露守卫三层协作，玩家的话自动进正确频道（夜里狼人的话自动发给所有狼）。
 
 ```
 packs/classic/pack.md            ← 规则（人类语言）
 packs/classic/roles/女巫.md       ← 角色卡（人类语言，含“## 初始属性”）
-werewolf/server.py               ← MCP stdio 服务（40 个工具，零第三方依赖）
-werewolf/engine.py               ← 通用牌桌：属性 / 频道 / 计时 / 投票 / AI 座位
-werewolf/bots.py · llm.py        ← AI 玩家：视角→提示词→大脑(llm/prompt/replay)→校验落地
+werewolf/server.py               ← MCP stdio 服务（47 个工具，零第三方依赖）
+werewolf/engine.py               ← 通用牌桌：属性 / 频道 / 计时 / 投票 / AI 座位 / 用户消息 / 输入自动路由
+werewolf/bots.py · llm.py        ← AI 玩家：视角→提示词→大脑(llm/prompt/replay)→校验落地（llm 支持 tools）
+werewolf/host.py · guard.py      ← 控制台宿主：本地快指令 + AI 法官工具循环 + 泄露守卫
 demo/demo_game.py                ← 脚本化 AI 法官打完整一局（7 人，含自然语言新增角色）
 demo/demo_ai_players.py          ← 7 名 AI 玩家整局（本地桩模型 + prompt 大脑 + 超时 + 并发）
+demo/ollama_live_test.py         ← 用本机 Ollama 真模型跑一遍宿主 + AI 玩家 + 防泄露（实测脚本）
 ```
 
 ## 快速开始
@@ -23,8 +26,10 @@ demo/demo_ai_players.py          ← 7 名 AI 玩家整局（本地桩模型 + p
 cd werewolf-ai
 python3 demo/demo_game.py          # 纯法官演示（含自然语言新增角色、超时拒绝、加权投票）
 python3 demo/demo_ai_players.py    # AI 玩家演示（llm 大脑走本地桩模型 + prompt 大脑 + 超时作废）
-python3 -m unittest discover -s tests -p "test_*.py"   # 48 个测试（stdlib，无依赖）
+python3 -m unittest discover -s tests -p "test_*.py"   # 96 个测试（stdlib，无依赖）
 python3 -m werewolf.server         # 以 MCP stdio 服务方式启动（一般由 AI 客户端拉起）
+python3 -m werewolf host --me 老王 --base-url http://127.0.0.1:11434/v1 --model qwen2.5:3b --tools mini --num-ctx 8192   # 控制台客户端（接 Ollama / 任意 OpenAI 兼容接口）
+python3 -m werewolf host --me 老王 --script demo/client_script.txt   # 无模型的脚本化演示
 ```
 
 接入任何支持 MCP 的 AI 客户端（Claude Desktop / 豆包工作台 / 其它 Agent），配置：
@@ -154,14 +159,22 @@ prop_modify(player="小红", key="vote_weight", op="add", value=1)
 - **超时即无动作**：模型没在预算内回 → `status="TIMEOUT"`；回了但已过截止 → 整条回复作废（`LATE_REPLY`）；阶段已截止才调用 → `PHASE_EXPIRED`（连模型都不调）。法官照角色卡「超时」条款处理。
 - 详见 [`docs/ai_players.md`](docs/ai_players.md)。
 
-## MCP 工具（40 个）
+### 8. 人类用户的消息与输入
+
+- `tell_user(game_id, users, msg)`：对某个玩家 / 一组玩家 / `"all"` 说话，进收件箱 `user_inbox`；`ask_user(game_id, user, prompt, timeout_s?)`：向某人提问，`user_reply` 回答，**到点自动 timeout，没回答不算已回答**。
+- `player_input(game_id, player, text)`：玩家在客户端说的话由引擎**按频道拓扑 + 阶段类型**自动路由——夜里狼人进 `wolf`（所有狼人可见）、预言家/女巫进自己私有频道、村民自动建 `私-<自己>`；白天进 `public`；出局进 `dead`。不读角色名，自定义角色同样适用。
+- `setup_channels(game_id)`：按角色卡 `channel:` 声明建阵营频道（经典包：`狼人.md` 写了 `channel: wolf`）+ 每人 `私-<玩家名>`；`deal_roles(game_id, {角色: 数量})` 随机发牌。
+- 客户端宿主 `python3 -m werewolf host` 把这些串起来：快指令、`tell_user` 直接打印、`ask_user` 阻塞等你敲一行、`player_input` 自动落地；外加**泄露守卫**（打探身份的问题不问模型就拒答，模型回复与公告逐句审计，命中即替换并记 `journal`）。详见 [`docs/client.md`](docs/client.md)。
+
+## MCP 工具（47 个）
 
 | 分组 | 工具 |
 | --- | --- |
 | 规则包 | `pack_list` `pack_read` `pack_define` `role_define` |
-| 对局 | `game_create` `game_list` `game_status` `assign_roles` `game_start` `game_end` `save_game` `load_game` |
+| 对局 | `game_create` `game_list` `game_status` `assign_roles` `deal_roles` `setup_channels` `game_start` `game_end` `save_game` `load_game` |
 | 计时阶段 | `phase_open` `phase_close` `phase_status` `act` |
-| 交流 | `channel_create` `channel_list` `say` `inbox` `channel_read` `whisper` |
+| 交流 | `channel_create` `channel_list` `say` `inbox` `channel_read` `whisper` `player_input` |
+| 用户消息 | `tell_user` `ask_user` `user_reply` `user_inbox` |
 | 属性 | `prop_set` `prop_modify` `prop_get` `prop_history` |
 | 投票 | `vote_cast` `vote_tally` |
 | 生死与审计 | `player_kill` `player_revive` `journal` |
@@ -173,18 +186,21 @@ prop_modify(player="小红", key="vote_weight", op="add", value=1)
 
 ```
 werewolf-ai/
-├── werewolf/            # engine.py 牌桌 / packs.py 规则包 / bots.py + llm.py AI 玩家 / server.py MCP 服务 / errors.py
+├── werewolf/            # engine.py 牌桌 / packs.py 规则包 / bots.py + llm.py AI 玩家 / host.py 控制台宿主 / guard.py 泄露守卫 / server.py MCP 服务 / errors.py
 ├── packs/classic/       # 经典规则包：pack.md + roles/{狼人,预言家,女巫,猎人,村民}.md
 ├── docs/judge_prompt.md # AI 法官系统提示词模板
 ├── docs/mcp.md          # 工具参考
 ├── docs/ai_players.md   # AI 玩家：大脑 / 提示词 / 回复协议 / 超时 / 接入真实模型
-├── demo/                # MCP 客户端 + 纯法官演示 + AI 玩家演示
-└── tests/               # 引擎单测 + AI 玩家测试 + MCP 协议端到端测试（stdlib unittest，无依赖）
+├── docs/client.md       # 控制台客户端：快指令 / 输入路由 / tell_user·ask_user / 防泄露 / Ollama 实测
+├── docs/ollama_live_report.md  # 本机 Ollama 实测记录
+├── demo/                # MCP 客户端 + 纯法官演示 + AI 玩家演示 + 控制台脚本 + Ollama 实测脚本
+└── tests/               # 引擎单测 + AI 玩家 + 用户 I/O / 守卫 + 宿主 + MCP 协议端到端（stdlib unittest，无依赖）
 ```
 
 ## 说明与边界
 
 - 对局状态保存在 MCP 服务进程内存里；重启即失，需要留存请 `save_game`，之后 `load_game`（AI 座位配置与预设回复队列一并存档，API Key 不落盘）。
 - 引擎只拒绝“越权/超时/状态不对”的操作，不做任何规则推理——**判决权 100% 在法官（AI）手里**，这是“自然语言改规则”的前提。
+- 引擎只拒绝“越权/超时/状态不对”的操作，不做任何规则推理；泄露守卫是确定性启发式兜底（拦句式 + 审计断言），不是形式化证明，每次拦截都记在 `journal`（`guard_probe_blocked` / `leak_blocked`）。
 - 最小测试环境：Python 3.10+，纯标准库。CI 覆盖 Ubuntu / Windows / macOS。
 - License: [MIT](LICENSE)。

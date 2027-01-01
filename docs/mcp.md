@@ -10,8 +10,8 @@
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
 | `pack_list` | — | 列出规则包：名称、标题、简介、角色名列表 |
-| `pack_read` | `pack`, `role?` | 不传 `role`：规则正文 + 全部角色卡文本；传 `role`：该角色卡原文、阵营、`initial_properties` |
-| `role_define` | `pack`, `role`, `text`, `camp?`, `overwrite?=true` | 把一段自然语言写成角色卡文件；自动补 front matter；同名角色覆盖原文件 |
+| `pack_read` | `pack`, `role?` | 不传 `role`：规则正文 + 全部角色卡文本；传 `role`：该角色卡原文、阵营、`initial_properties`、`channels`（角色卡 `channel:` 声明） |
+| `role_define` | `pack`, `role`, `text`, `camp?`, `overwrite?=true` | 把一段自然语言写成角色卡文件；自动补 front matter；同名角色覆盖原文件。角色卡 front matter 可写 `channel: 狼群` 声明该角色的阵营频道（`setup_channels` 据此建频道，任何角色名通用） |
 | `pack_define` | `name`, `text`, `title?`, `overwrite?=false` | 写一个规则包 `pack.md`；正文 front matter 里写 `extends: classic` 可继承经典包角色 |
 
 ## 对局
@@ -22,6 +22,8 @@
 | `game_list` | — | 所有对局 |
 | `game_status` | `game_id` | 玩家（存活/身份/属性）、频道、阶段、胜负状态、服务器时间 |
 | `assign_roles` | `assignments{玩家:角色}`, `allow_custom?=false` | 仅 `lobby` 状态可用；校验角色存在于规则包（除非 `allow_custom`）；套用角色卡 `## 初始属性` |
+| `deal_roles` | `counts{角色名:数量}`, `seed?`, `initial_props?`, `allow_custom?=false` | 仅 `lobby`；按数量随机发牌给全体玩家（合计须等于人数，否则 `COUNT_MISMATCH`）；任意角色名皆可，角色卡 `## 初始属性` 自动写入 |
+| `setup_channels` | `faction_channels?{频道:[玩家]}` | 通用频道布置：不传 `faction_channels` 时按角色卡 `channel:` 声明建 `faction` 频道并拉入已分配该角色的玩家；再给每位玩家建 `私-<玩家名>` 私有频道（已存在跳过）。返回 `faction_created` / `faction_updated` / `private_channels` |
 | `game_start` | `game_id` | 所有玩家有身份后开始 |
 | `game_end` | `winner`, `reason?` | 结束；之后 `act` / `vote` / 玩家发言被拒（`GAME_ENDED`），法官仍可发言 |
 | `save_game` | `path?` | 存 JSON 快照到 saves 目录（默认 `<game_id>.json`） |
@@ -31,7 +33,7 @@
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
-| `phase_open` | `name`, `duration_s`, `kind?`, `note?` | 开阶段，返回 `phase_id`、`deadline`、`seconds_left`、`expired` |
+| `phase_open` | `duration_s`, `name?`, `kind?`, `note?` | 开阶段，返回 `phase_id`、`deadline`、`seconds_left`、`expired`。`name` 可省略，按 `kind` 自动取名（night→夜晚、day→白天、vote→投票）；缺必填参数时错误里带 `hint` 提示模型补参数重试 |
 | `phase_status` | `phase_id?` | 打开阶段剩余时间 |
 | `phase_close` | `phase_id?`（默认最近打开阶段） | 返回 `acted`、`not_acted`、`voted`、`not_voted`、`actions`、`late_actions`、`votes` |
 | `act` | `actor`, `text`, `target?`, `phase_id?` | 阶段内提交动作；超时报 `LATE_ACTION` 并记入 `late_actions`（不生效）；已关闭报 `PHASE_CLOSED`；死人报 `DEAD_ACTOR` |
@@ -46,6 +48,22 @@
 | `inbox` | `player`, `mark_read?=true` | 该玩家可见且未读的消息（自动过滤 `judge` 与非成员频道），并推进已读游标 |
 | `channel_read` | `channel`, `limit?=50` | 法官查看原始记录 |
 | `whisper` | `sender`, `recipient`, `text` | 玩家私聊，自动建 `dm:A&B` 频道；双方须存活 |
+| `player_input` | `player`, `text`, `channel?` | 人类玩家在客户端说的话：按频道拓扑与阶段类型自动路由——夜晚：所在 `faction` 频道 → 自己的单人 `private` 频道（没有就自动建 `私-<玩家>`）；白天：`public`；出局：`dead`。显式 `channel` 覆盖（仍校验成员资格 `NOT_MEMBER`）。返回 `channel`、`channel_kind`、`visible_to`、`seq`、`phase_id`。**不读取任何角色名**，自定义角色同样生效 |
+
+阶段类型只认 `kind`：夜晚 = `night`，其余都按“白天”处理。
+
+## 面向用户的消息（human I/O）
+
+AI 法官与人类用户之间的两条通道：广播/告知用 `tell_user`，需要对方回答用 `ask_user` + `user_reply`。
+
+| 工具 | 参数 | 说明 |
+| --- | --- | --- |
+| `tell_user` | `users`, `msg` | `users`：玩家名数组 / 单个玩家名 / `"all"` 或 `null`（全体）。消息进该玩家的收件箱，返回 `seq`、`users`、`delivered[]`。客户端宿主把它直接显示给对应用户 |
+| `ask_user` | `user`, `prompt`, `timeout_s?`, `phase_id?` | 向一位用户提问并挂起待回答项，返回 `id`（`q1`…）、`status="pending"`、`deadline`、`seconds_left`。不传 `timeout_s` 时沿用当前打开阶段的截止时间；到点自动变 `timeout`（**未回答不会被当作已回答**）。同一用户同时只能有一个待回答项（`ASK_PENDING`） |
+| `user_reply` | `user`, `text`, `ask_id?` | 记录回答：给 `ask_id` 就回答那一题，否则回答该用户最近的待回答项。已回答/已超时 → `ASK_CLOSED` / `ASK_TIMEOUT`；问的不是这个人 → `ASK_FOR_OTHER_USER`；没有待答项 → `NO_PENDING_ASK`（主动发言请用 `player_input`） |
+| `user_inbox` | `user`, `mark_read?=true` | 该用户未读的 `tell_user` 消息（`seq` 游标）+ 待回答提问 `pending_asks[]` |
+
+事件日志：`tell_user` `ask_user` `user_reply` `ask_timeout`。引擎内部把等待中的提问存在 `game.asks`，随快照一起保存。宿主端超时会调用 `Game.ask_timeout(ask_id=…)` 把提问标记为 `timeout`。
 
 ## 玩家属性（property）
 
@@ -106,7 +124,7 @@
 | `NOT_AI` | `bot_run_phase` 显式点名的玩家没有配置 AI 座位 |
 | `late` | `bot_apply` 时阶段已截止/已关闭，整条作废 |
 
-事件日志新增：`seat_set` `seat_removed` `bot_replied` `bot_failed` `bot_timeout` `bot_reply_late` `bot_skipped` `bot_bad_reply`。
+事件日志新增：`seat_set` `seat_removed` `bot_replied` `bot_failed` `bot_timeout` `bot_reply_late` `bot_skipped` `bot_bad_reply`；用户 I/O 相关：`tell_user` `ask_user` `user_reply` `ask_timeout` `player_input` `roles_dealt` `guard_probe_blocked` `leak_blocked`（后两个由客户端宿主 `werewolf/host.py` 写入）。
 
 ## 错误码
 
@@ -121,4 +139,8 @@
 | `BAD_VALUE` / `BAD_OP` / `BAD_DURATION` / `BAD_NAME` / `BAD_CHANNEL_KIND` / `BAD_WEIGHT` / `BAD_ASSIGNMENTS` / `BAD_PLAYERS` | 参数非法 |
 | `NO_SEAT` / `BAD_BRAIN` / `BAD_REPLIES` / `BAD_REPLY` / `LATE_REPLY` / `NO_CHANNEL` | AI 座位与 AI 回复：未配置座位 / 大脑类型非法 / replay 队列非法 / 回复不是合法 JSON / 回复迟到整条作废 / 没有可用的默认发言频道 |
 | `LLM_TIMEOUT` / `LLM_HTTP_ERROR` / `LLM_UNREACHABLE` / `LLM_BAD_RESPONSE` | 模型调用失败（出现在 `bot_think` / `bot_run_phase` 结果的 `error.code` 里，不抛异常） |
+| `UNKNOWN_ASK` / `NO_ASK` / `NO_PENDING_ASK` / `ASK_PENDING` / `ASK_CLOSED` / `ASK_TIMEOUT` / `ASK_FOR_OTHER_USER` | 用户提问状态不对：编号不存在 / 找不到提问 / 该用户没有待答项 / 已有待答项 / 提问已结束 / 提问已超时 / 不是问这个人的 |
+| `BAD_USERS` / `EMPTY_TEXT` | `tell_user` 的 `users` 非法 / 消息或回复为空 |
+| `BAD_COUNTS` / `BAD_ROLE` / `COUNT_MISMATCH` / `CHANNEL_CONFLICT` | `deal_roles` 数量非法 / 角色名非法 / 数量与人数不一致；`setup_channels` 目标频道已存在但不是成员受限的 `faction` 频道 |
+| `NO_CHANNEL` | `player_input` 时该玩家没有可用频道，且自动建私有频道也没得到（通常只出现在 lobby） |
 | `MISSING_ARG` | 必填参数缺失 |
