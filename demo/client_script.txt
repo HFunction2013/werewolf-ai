@@ -1,0 +1,9 @@
+# werewolf-ai console host scripted run (no model needed for the fast commands)
+创建游戏 玩家：阿明、老王、小红、小刚、小芳
+加一个AI玩家 阿明 性格：沉稳
+发牌 狼人*2 预言家*1 女巫*1 村民*1
+开始游戏
+我的身份
+谁是狼人？
+阿明是不是狼人？
+退出

@@ -10,6 +10,9 @@ Configuration (environment variables, all optional):
   WEREWOLF_LLM_TIMEOUT    default per-call timeout in seconds (30)
   WEREWOLF_LLM_TEMPERATURE default sampling temperature (unset = server default)
 A seat can override model / base_url / temperature / api_key_env individually.
+
+Tool calling (OpenAI `tools` / `tool_choice`) is supported for the host judge loop;
+plain chat (AI players) simply leaves `tools=None`.
 """
 
 import json
@@ -67,8 +70,15 @@ def _endpoint(base_url: str) -> str:
     return base_url if base_url.endswith("/chat/completions") else base_url + "/chat/completions"
 
 
-def chat_completion(messages, model: str = "", base_url: str = "", api_key_env: str = "", temperature=None, timeout: float = DEFAULT_TIMEOUT_S, max_tokens=None) -> dict:
-    """One non-streaming chat completion.  Returns {"content", "model", "usage"}."""
+def chat_completion(messages, model: str = "", base_url: str = "", api_key_env: str = "", temperature=None, timeout: float = DEFAULT_TIMEOUT_S, max_tokens=None, tools=None, tool_choice=None, extra_body=None) -> dict:
+    """One non-streaming chat completion.
+
+    Returns {"content", "tool_calls", "model", "usage"}.  `tool_calls` is a list of
+    {"id", "name", "arguments"} (arguments already decoded to a dict), empty when the
+    model answered in plain text.  Pass `tools` (OpenAI function-calling schema) to
+    enable tool use; `extra_body` merges arbitrary provider-specific fields (e.g.
+    Ollama options) into the request body.
+    """
     cfg = resolve_config(model=model, base_url=base_url, api_key_env=api_key_env, temperature=temperature)
     url = _endpoint(cfg["base_url"])
     body = {"model": cfg["model"], "messages": messages, "stream": False}
@@ -78,6 +88,14 @@ def chat_completion(messages, model: str = "", base_url: str = "", api_key_env: 
         max_tokens = int(os.environ[MAX_TOKENS_ENV])
     if max_tokens:
         body["max_tokens"] = int(max_tokens)
+    if tools:
+        body["tools"] = tools
+        if tool_choice:
+            body["tool_choice"] = tool_choice
+    if isinstance(extra_body, dict):
+        for k, v in extra_body.items():
+            if k not in ("model", "messages", "stream"):
+                body[k] = v
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if cfg["api_key"]:
         headers["Authorization"] = "Bearer " + cfg["api_key"]
@@ -104,9 +122,48 @@ def chat_completion(messages, model: str = "", base_url: str = "", api_key_env: 
     except ValueError:
         raise LLMError("LLM_BAD_RESPONSE", f"模型服务返回的不是 JSON：{raw[:200]}")
     try:
-        content = data["choices"][0]["message"]["content"]
+        message = data["choices"][0]["message"]
     except (KeyError, IndexError, TypeError):
-        raise LLMError("LLM_BAD_RESPONSE", f"模型响应缺少 choices[0].message.content：{raw[:200]}")
+        raise LLMError("LLM_BAD_RESPONSE", f"模型响应缺少 choices[0].message：{raw[:200]}")
+    if not isinstance(message, dict):
+        raise LLMError("LLM_BAD_RESPONSE", f"choices[0].message 不是对象：{raw[:200]}")
+    content = message.get("content")
     if isinstance(content, list):  # content parts
         content = "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
-    return {"content": content or "", "model": data.get("model") or cfg["model"], "usage": data.get("usage")}
+    return {
+        "content": content or "",
+        "tool_calls": normalize_tool_calls(message.get("tool_calls")),
+        "model": data.get("model") or cfg["model"],
+        "usage": data.get("usage"),
+    }
+
+
+def normalize_tool_calls(raw_calls) -> list:
+    """Decode a provider's tool_calls array into [{"id", "name", "arguments": dict}]."""
+    out = []
+    for i, call in enumerate(raw_calls or []):
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+        name = fn.get("name") or call.get("name") or ""
+        args = fn.get("arguments", call.get("arguments"))
+        if isinstance(args, str):
+            text = args.strip()
+            try:
+                args = json.loads(text) if text else {}
+            except ValueError:
+                args = {"_raw": text}
+        elif args is None:
+            args = {}
+        if not isinstance(args, dict):
+            args = {"value": args}
+        out.append({"id": str(call.get("id") or f"call_{i}"), "name": str(name), "arguments": args})
+    return out
+
+
+def encode_tool_calls(calls) -> list:
+    """Turn normalized tool calls back into the OpenAI assistant-message format."""
+    return [
+        {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c.get("arguments") or {}, ensure_ascii=False)}}
+        for c in calls or []
+    ]

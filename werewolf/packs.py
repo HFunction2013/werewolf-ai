@@ -81,6 +81,12 @@ def _camp_from(body: str, meta: dict) -> str:
     return m.group(1) if m else ""
 
 
+def _channels_from(meta: dict):
+    """Faction channels a role card declares via front matter `channel: wolf` (or `channels: a, b`)."""
+    raw = meta.get("channel") or meta.get("channels") or ""
+    return [p.strip() for p in re.split(r"[,，]", raw) if p.strip()]
+
+
 class PackStore:
     def __init__(self, packs_dir: str):
         self.root = os.path.abspath(packs_dir)
@@ -175,6 +181,7 @@ class PackStore:
                     "name": rname,
                     "camp": _camp_from(body, meta),
                     "summary": meta.get("summary") or _first_summary(body),
+                    "channels": _channels_from(meta),
                     "source_pack": pname,
                 }
         return list(seen.values())
@@ -212,6 +219,7 @@ class PackStore:
                         "pack": pack,
                         "role": role,
                         "camp": _camp_from(body, meta),
+                        "channels": _channels_from(meta),
                         "text": text,
                         "body": body,
                         "initial_properties": parse_initial_props(body),
@@ -225,6 +233,16 @@ class PackStore:
             return True
         except GameError:
             return False
+
+    def faction_channels(self, pack: str) -> dict:
+        """{channel name: [role names]} declared by role cards (`channel:` front matter)."""
+        out = {}
+        for r in self.list_roles(pack):
+            for c in r.get("channels") or []:
+                out.setdefault(c, [])
+                if r["name"] not in out[c]:
+                    out[c].append(r["name"])
+        return out
 
     def define_role(self, pack: str, role: str, text: str, camp: str = "", overwrite: bool = True) -> dict:
         """Create / overwrite a role card purely from natural language."""

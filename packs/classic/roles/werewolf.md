@@ -1,6 +1,7 @@
 ---
 name: 狼人
 camp: 狼人阵营
+channel: wolf
 ---
 # 狼人
 

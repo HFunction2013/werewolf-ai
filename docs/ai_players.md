@@ -156,3 +156,7 @@ python3 tests/test_ai_players.py   # 28 个测试：视角隔离、回复解析�
 ```
 
 `demo/demo_ai_players.py` 自带一个本地桩模型服务（实现 `/v1/chat/completions`，按剧本回复），不需要 API Key；把 `WEREWOLF_LLM_*` 换成真实模型即可变成真 AI 对局。
+
+控制台宿主（`python3 -m werewolf host`）里用一句话就能加 AI 玩家（“加一个AI玩家 老王 性格：激进” → `ai_seat_set`），并可用真实 Ollama 模型跑通“法官开阶段 → `bot_run_phase` → 狼人频道发言”的整条链路，见 [`client.md`](client.md) 与 [`ollama_live_report.md`](ollama_live_report.md)。
+
+注意：夜间默认发言频道由频道拓扑决定——调用 `setup_channels` 后每人都有 `私-<玩家名>`，于是夜里非阵营玩家的 `default_say_channel` 是自己的私有频道（不会在夜里往 `public` 说话）；未建私有频道时村民的夜间默认频道仍是 `public`（v0.2.0 起的行为，有测试锁定）。

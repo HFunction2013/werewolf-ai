@@ -16,6 +16,8 @@ JUDGE_SPEAKERS = {"法官", "judge", "Judge", "JUDGE", "上帝", "gm", "GM", "na
 ABSTAIN_LABELS = {"弃票", "弃权", "abstain", "pass", "none"}
 CHANNEL_KINDS = {"public", "faction", "private", "dead", "judge"}
 AI_BRAINS = {"llm", "replay", "prompt"}
+ALL_USERS = {"all", "everyone", "全部", "所有人", "全体", "*"}
+PRIVATE_CHANNEL_PREFIX = "私-"
 
 
 def _now() -> float:
@@ -49,10 +51,13 @@ class Game:
                 "properties": {"vote_weight": 1},  # 默认票权；角色技能可用属性工具修改
                 "prop_log": [],
                 "read": {},
+                "user_read": 0,  # cursor into self.user_messages (tell_user outbox)
             }
         self.channels = {}
         self.phases = []
         self.seats = {}  # player -> AI seat config (control plane, not game state)
+        self.user_messages = []  # outbox of tell_user messages addressed to human users
+        self.asks = []  # questions waiting for / answered by a user (ask_user / user_reply)
         self.log = []
         self._seq = 0
         # Every table starts with three fixed channels.
@@ -244,6 +249,47 @@ class Game:
         opens = [p for p in self.phases if p["status"] == "open"]
         return opens[-1] if opens else None
 
+    def _solo_private_channel(self, player: str):
+        """A private channel whose only member is `player` (DM channels with two members don't count)."""
+        for name, ch in self.channels.items():
+            if ch["kind"] == "private" and ch["members"] == [player]:
+                return name
+        return None
+
+    def auto_channel(self, player: str, create_private: bool = False):
+        """Where a player's utterance goes by default, derived from channel topology + phase kind only.
+
+        dead -> dead; night -> the faction channel the player belongs to, else their solo private
+        channel, else (optionally auto-created) ``私-<player>``; otherwise -> public.
+        Roles and rule text are never inspected, so any natural-language role routes correctly.
+        """
+        p = self._player(player)
+        if self.state != "running":
+            return None
+        priv = self._solo_private_channel(player)
+        if not p["alive"]:
+            dead = self.channels.get("dead")
+            if dead is not None and (dead["members"] is None or player in dead["members"]):
+                return "dead"
+            return None
+        phase = self.latest_open_phase()
+        if phase is not None and phase["kind"] == "night":
+            for name, ch in self.channels.items():
+                if ch["kind"] == "faction" and ch["members"] is not None and player in ch["members"]:
+                    return name
+            if priv is not None:
+                return priv
+            if create_private:
+                name = PRIVATE_CHANNEL_PREFIX + player
+                if name not in self.channels:
+                    self.channel_create(name, "private", [player])
+                return name
+            return None
+        pub = self.channels.get("public")
+        if pub is not None and (pub["members"] is None or player in pub["members"]):
+            return "public"
+        return None
+
     def player_view(self, player: str, limit: int = 0) -> dict:
         """What a single player is allowed to know: own identity/properties, visible channels and messages, phase clock."""
         p = self._player(player)
@@ -269,19 +315,9 @@ class Game:
         opens = [self._phase_view(ph) for ph in self.phases if ph["status"] == "open"]
         phase = opens[-1] if opens else None
         say_channels = [c["name"] for c in visible_channels if c["can_speak"]]
-        default_channel = None
-        if say_channels:
-            if not alive:
-                default_channel = "dead" if "dead" in say_channels else say_channels[0]
-            elif phase is not None and phase["kind"] == "night":
-                faction = [c["name"] for c in visible_channels if c["can_speak"] and c["kind"] == "faction"]
-                private = [c["name"] for c in visible_channels if c["can_speak"] and c["kind"] == "private"]
-                preferred = faction or private or (["public"] if "public" in say_channels else say_channels)
-                default_channel = preferred[0]
-            elif "public" in say_channels:
-                default_channel = "public"
-            else:
-                default_channel = say_channels[0]
+        default_channel = self.auto_channel(player)
+        if default_channel not in say_channels:
+            default_channel = ("public" if "public" in say_channels else (say_channels[0] if say_channels else None))
         open_now = phase is not None and not phase.get("expired", False)
         return {
             "game_id": self.id,
@@ -307,6 +343,259 @@ class Game:
     def note(self, kind: str, **data) -> dict:
         """Append a custom audit event (used by the bot runtime)."""
         return self._event(kind, **data)
+
+    # -------------------------------------------- user-facing messages (human I/O)
+    def tell_user(self, users, msg: str) -> dict:
+        """Queue a message for human users (async outbox; read back through user_inbox).
+
+        users: list of player names / a single player name / None / "all" (everyone).
+        """
+        if not isinstance(msg, str) or not msg.strip():
+            raise GameError("EMPTY_TEXT", "发给用户的内容不能为空")
+        if users is None or (isinstance(users, str) and users.strip().lower() in ALL_USERS):
+            targets = None
+        else:
+            items = [users] if isinstance(users, str) else users
+            if not isinstance(items, list) or not items:
+                raise GameError("BAD_USERS", 'users 必须是玩家名数组、单个玩家名，或 "all" 表示全体')
+            if any(isinstance(x, str) and x.strip().lower() in ALL_USERS for x in items):
+                targets = None  # models often write ["all"]; treat it as a broadcast
+            else:
+                targets = []
+                for u in items:
+                    if not isinstance(u, str):
+                        raise GameError("BAD_USERS", "users 里的每一项都必须是玩家名")
+                    self._player(u)
+                    if u not in targets:
+                        targets.append(u)
+        rec = {"seq": len(self.user_messages) + 1, "ts": _now(), "users": targets, "text": msg}
+        self.user_messages.append(rec)
+        self._event("tell_user", users=targets if targets is not None else "all", text=msg)
+        return {"seq": rec["seq"], "users": targets if targets is not None else "all", "text": msg, "delivered": list(self.players) if targets is None else targets}
+
+    def _refresh_asks(self) -> list:
+        """Mark pending questions whose deadline has passed as timeout."""
+        now = _now()
+        expired = []
+        for a in self.asks:
+            if a["status"] == "pending" and a["deadline"] is not None and now > a["deadline"]:
+                a["status"] = "timeout"
+                a["closed_at"] = now
+                self._event("ask_timeout", ask_id=a["id"], user=a["user"])
+                expired.append(a)
+        return expired
+
+    def _find_ask(self, ask_id=None, user=None):
+        if ask_id is not None:
+            for a in self.asks:
+                if a["id"] == ask_id:
+                    return a
+            raise GameError("UNKNOWN_ASK", f"没有编号为 {ask_id} 的提问")
+        if user is not None:
+            hits = [a for a in self.asks if a["user"] == user]
+            if hits:
+                return hits[-1]
+        raise GameError("NO_ASK", "没有待回答的提问")
+
+    def _ask_view(self, a: dict) -> dict:
+        view = {k: a.get(k) for k in ("id", "user", "prompt", "phase_id", "deadline", "status", "reply", "created_at", "answered_at", "closed_at")}
+        view["game_id"] = self.id
+        if a["status"] == "pending":
+            view["seconds_left"] = None if a["deadline"] is None else round(max(0.0, a["deadline"] - _now()), 3)
+        return view
+
+    def ask_user(self, user: str, prompt: str, timeout_s=None, phase_id=None) -> dict:
+        """Ask one user a question.  The answer arrives through user_reply(); unanswered questions time out."""
+        if self.state == "ended":
+            raise GameError("GAME_ENDED", "游戏已结束")
+        self._player(user)
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise GameError("EMPTY_TEXT", "提问内容不能为空")
+        self._refresh_asks()
+        pending = [a for a in self.asks if a["user"] == user and a["status"] == "pending"]
+        if pending:
+            raise GameError("ASK_PENDING", f"{user} 还有一个没回答的问题（{pending[-1]['id']}）", "先等它回答或超时，再提新问题")
+        phase = self._phase(phase_id) if phase_id is not None else None
+        now = _now()
+        deadline = None
+        if timeout_s is not None:
+            if not _is_number(timeout_s) or timeout_s <= 0:
+                raise GameError("BAD_DURATION", "timeout_s 必须是正数（秒）")
+            deadline = round(now + timeout_s, 3)
+            if phase is None:
+                phase = self.latest_open_phase()
+        else:
+            if phase is None:
+                phase = self.latest_open_phase()
+            if phase is not None and phase["status"] == "open":
+                deadline = phase["deadline"]
+        ask = {
+            "id": f"q{len(self.asks) + 1}",
+            "user": user,
+            "prompt": prompt,
+            "phase_id": phase["id"] if phase else None,
+            "created_at": now,
+            "deadline": deadline,
+            "status": "pending",
+            "reply": None,
+            "answered_at": None,
+            "closed_at": None,
+        }
+        self.asks.append(ask)
+        self._event("ask_user", ask_id=ask["id"], user=user, prompt=prompt, deadline=deadline)
+        return self._ask_view(ask)
+
+    def ask_timeout(self, ask_id=None, user=None) -> dict:
+        """Give up on a pending question (host timed out waiting for the answer)."""
+        self._refresh_asks()
+        if ask_id is not None:
+            ask = self._find_ask(ask_id=ask_id)
+            if ask["status"] == "timeout":
+                return self._ask_view(ask)  # already timed out (deadline raced the host): idempotent
+            if ask["status"] != "pending":
+                raise GameError("ASK_CLOSED", f"提问 {ask_id} 已是 {ask['status']} 状态，不能再标记超时")
+        else:
+            pending = [a for a in self.asks if a["status"] == "pending" and (user is None or a["user"] == user)]
+            if not pending:
+                raise GameError("NO_PENDING_ASK", "没有待回答的提问")
+            ask = pending[-1]
+        ask["status"] = "timeout"
+        ask["closed_at"] = _now()
+        self._event("ask_timeout", ask_id=ask["id"], user=ask["user"])
+        return self._ask_view(ask)
+
+    def user_reply(self, user: str, text: str, ask_id=None) -> dict:
+        """Record a user's answer to the pending (or explicitly named) question."""
+        self._player(user)
+        if not isinstance(text, str) or not text.strip():
+            raise GameError("EMPTY_TEXT", "回复内容不能为空")
+        self._refresh_asks()
+        if ask_id is not None:
+            ask = self._find_ask(ask_id=ask_id)
+            if ask["user"] != user:
+                raise GameError("ASK_FOR_OTHER_USER", f"提问 {ask_id} 是问 {ask['user']} 的，不是问 {user} 的")
+            if ask["status"] != "pending":
+                raise GameError("ASK_CLOSED", f"提问 {ask_id} 已是 {ask['status']} 状态，不能再回复", "需要的话重新 ask_user")
+        else:
+            pending = [a for a in self.asks if a["user"] == user and a["status"] == "pending"]
+            if pending:
+                ask = pending[-1]
+            else:
+                last = [a for a in self.asks if a["user"] == user]
+                if last and last[-1]["status"] == "timeout":
+                    raise GameError("ASK_TIMEOUT", f"{user} 的上一个提问已超时，不能再补答", "玩家主动发言请用 player_input(player, text)")
+                raise GameError("NO_PENDING_ASK", f"{user} 当前没有待回答的提问", "玩家主动发言请用 player_input(player, text)")
+        ask["status"] = "answered"
+        ask["reply"] = text
+        ask["answered_at"] = _now()
+        self._event("user_reply", ask_id=ask["id"], user=user, text=text)
+        return self._ask_view(ask)
+
+    def user_inbox(self, user: str, mark_read: bool = True) -> dict:
+        """User-facing inbox: unread tell_user messages addressed to `user` + their pending questions."""
+        p = self._player(user)
+        self._refresh_asks()
+        cursor = int(p.get("user_read") or 0)
+        msgs, last_seq = [], cursor
+        for rec in self.user_messages:
+            if rec["seq"] <= cursor:
+                continue
+            last_seq = rec["seq"]
+            if rec["users"] is None or user in rec["users"]:
+                msgs.append({"seq": rec["seq"], "ts": rec["ts"], "text": rec["text"]})
+        if mark_read and last_seq > cursor:
+            p["user_read"] = last_seq
+        return {
+            "user": user,
+            "messages": msgs,
+            "pending_asks": [self._ask_view(a) for a in self.asks if a["user"] == user and a["status"] == "pending"],
+        }
+
+    def player_input(self, player: str, text: str, channel=None) -> dict:
+        """A human player typed something: auto-route it to the right channel and record who can see it.
+
+        Night: faction channel -> own private channel (auto-creating ``私-<player>``).
+        Day: public.  Dead: dead.  Explicit `channel` overrides (membership still enforced by say()).
+        """
+        self._require_running()
+        p = self._player(player)
+        if not isinstance(text, str) or not text.strip():
+            raise GameError("EMPTY_TEXT", "输入内容不能为空")
+        dest = channel or self.auto_channel(player, create_private=True)
+        if dest is None:
+            raise GameError("NO_CHANNEL", f"{player} 现在没有可以发言的频道", "用 channel_create 建一个包含该玩家的频道")
+        phase = self.latest_open_phase()
+        res = self.say(dest, player, text)
+        self._event("player_input", player=player, channel=dest, text=text, phase_id=phase["id"] if phase else None)
+        return {
+            "player": player,
+            "channel": dest,
+            "channel_kind": self.channels[dest]["kind"],
+            "channel_members": self.channels[dest]["members"],
+            "visible_to": self.channels[dest]["members"] if self.channels[dest]["members"] is not None else "all",
+            "phase_id": phase["id"] if phase else None,
+            "seq": res["seq"],
+        }
+
+    # ----------------------------------------------------------- setup / flow
+    def deal_roles(self, counts: dict, initial_props=None, seed=None) -> dict:
+        """Shuffle roles by counts ({role name: how many}) onto all players.  Any role name is accepted."""
+        if self.state != "lobby":
+            raise GameError("ALREADY_STARTED", "开局后不能再发牌")
+        if not isinstance(counts, dict) or not counts:
+            raise GameError("BAD_COUNTS", "counts 必须是 {角色名: 数量} 对象")
+        pool = []
+        for role, n in counts.items():
+            if not isinstance(role, str) or not role.strip():
+                raise GameError("BAD_ROLE", "角色名必须是非空字符串")
+            if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+                raise GameError("BAD_COUNTS", f"角色“{role}”的数量必须是非负整数")
+            pool += [role] * n
+        names = list(self.players)
+        if len(pool) != len(names):
+            raise GameError("COUNT_MISMATCH", f"角色数量合计 {len(pool)} 与玩家数 {len(names)} 不一致", "让两者相等")
+        import random as _random
+
+        rng = _random.Random(seed)
+        rng.shuffle(names)
+        assignments = dict(zip(names, pool))
+        res = self.assign_roles(assignments, initial_props or {})
+        self._event("roles_dealt", counts=dict(counts), seed=seed)
+        res["counts"] = dict(counts)
+        return res
+
+    def setup_channels(self, faction_channels=None, private_channels: bool = True) -> dict:
+        """Provision channels generically: faction channels from {channel: [players]} plus a solo private line per player."""
+        created, updated = {}, {}
+        fc = faction_channels if faction_channels is not None else {}
+        if not isinstance(fc, dict):
+            raise GameError("BAD_CHANNELS", "faction_channels 必须是 {频道名: [玩家名]} 对象")
+        for cname, members in fc.items():
+            if not isinstance(cname, str) or not cname.strip():
+                raise GameError("BAD_CHANNEL", "频道名不能为空")
+            members = list(dict.fromkeys(members or []))
+            if cname in self.channels:
+                ch = self.channels[cname]
+                if ch["kind"] != "faction" or ch["members"] is None:
+                    raise GameError("CHANNEL_CONFLICT", f"频道“{cname}”已存在但不是成员受限的 faction 频道", "换一个频道名")
+                for m in members:
+                    self._player(m)
+                    if m not in ch["members"]:
+                        ch["members"].append(m)
+                        updated.setdefault(cname, []).append(m)
+            else:
+                for m in members:
+                    self._player(m)
+                self.channel_create(cname, "faction", members)
+                created[cname] = members
+        privates = []
+        if private_channels:
+            for name in self.players:
+                cname = PRIVATE_CHANNEL_PREFIX + name
+                if cname not in self.channels:
+                    self.channel_create(cname, "private", [name])
+                privates.append(cname)
+        return {"faction_created": created, "faction_updated": updated, "private_channels": privates}
 
     # ----------------------------------------------------------- setup / flow
     def assign_roles(self, assignments: dict, initial_props=None) -> dict:
@@ -654,6 +943,8 @@ class Game:
             "channels": self.channels,
             "phases": self.phases,
             "seats": self.seats,
+            "user_messages": self.user_messages,
+            "asks": self.asks,
             "log": self.log,
             "seq": self._seq,
         }
@@ -671,6 +962,8 @@ class Game:
         g.channels = data["channels"]
         g.phases = data.get("phases", [])
         g.seats = data.get("seats", {})
+        g.user_messages = data.get("user_messages", [])
+        g.asks = data.get("asks", [])
         g.log = data.get("log", [])
         g._seq = data.get("seq", len(g.log))
         return g

@@ -57,7 +57,7 @@ TOOLS = [
     ),
     _tool(
         "role_define",
-        "用自然语言新增或覆盖一个角色卡（写进规则包的 roles/ 目录），无需改任何代码。text 为完整角色描述（含技能、超时规则、可选“## 初始属性”小节）。",
+        "用自然语言新增或覆盖一个角色卡（写进规则包的 roles/ 目录），无需改任何代码。text 为完整角色描述（含技能、超时规则、可选“## 初始属性”小节）；角色卡开头可写 `channel: 频道名` 声明该角色专属的阵营频道（setup_channels 会自动建立并拉人，任何角色名都适用）。",
         {"pack": _S, "role": _S, "text": _S, "camp": _S, "overwrite": _B},
         ["pack", "role", "text"],
     ),
@@ -88,18 +88,30 @@ TOOLS = [
     ),
     _tool("game_start", "身份分配完毕后开始游戏。", _GID, ["game_id"]),
     _tool(
+        "deal_roles",
+        "随机发牌：counts 为 {角色名: 数量}（任何角色名皆可，合计须等于玩家数）。角色卡里的“初始属性”会自动写入玩家属性。",
+        _p(_GID, {"counts": {"type": "object", "description": "{角色名: 数量}"}, "seed": {"type": ["integer", "number", "string", "null"]}, "initial_props": {"type": "object", "description": "{角色名: {属性: 值}} 额外初始属性"}, "allow_custom": _B}),
+        ["game_id", "counts"],
+    ),
+    _tool(
+        "setup_channels",
+        "按规则包自动布置频道：读取所有角色卡 front matter 里的 `channel:` 声明，建立阵营频道把对应角色（仅在这些角色已分配身份时）拉进去；并为每位玩家建立 `私-<玩家名>` 私有频道（已存在的跳过）。",
+        _p(_GID, {"faction_channels": {"type": ["object", "null"], "description": "可选，额外/显式指定 {频道名: [玩家名]}；不传则按角色卡声明自动推导"}}),
+        ["game_id"],
+    ),
+    _tool(
         "phase_open",
         "打开一个带时间限制的阶段（夜晚/发言/投票等），返回截止时间 deadline 与 seconds_left。超时后 act/vote 会被拒绝。",
         _p(
             _GID,
             {
-                "name": _S,
+                "name": {"type": "string", "description": "阶段名，可省略（省略时按 kind 自动取名：night→夜晚、day→白天、vote→投票）"},
                 "duration_s": _N,
                 "kind": {"type": "string", "description": "night / day / discussion / vote / other"},
                 "note": _S,
             },
         ),
-        ["game_id", "name", "duration_s"],
+        ["game_id", "duration_s"],
     ),
     _tool(
         "phase_close",
@@ -242,6 +254,37 @@ TOOLS = [
         _p(_GID, {"phase_id": _S, "players": {"type": "array", "items": _S}, "instruction": _S, "timeout_s": _N}),
         ["game_id"],
     ),
+    # ------------------------------------------------------ human-facing I/O
+    _tool(
+        "tell_user",
+        "对用户说话（异步，可批量/全体）：users 为玩家名数组、单个玩家名，或 \"all\"/null 表示全体。消息进入收件箱（user_inbox），由客户端直接展示给对应的人类用户。需要用户当场回答时改用 ask_user。",
+        _p(_GID, {"users": {"type": ["array", "string", "null"], "items": _S, "description": "玩家名 / 玩家名数组 / \"all\" / null"}, "msg": _S}),
+        ["game_id", "users", "msg"],
+    ),
+    _tool(
+        "ask_user",
+        "向某一位用户提问并挂起一个待回答项：返回 {id, user, prompt, status:\"pending\", deadline, seconds_left}。用户通过 user_reply 回答；不传 timeout_s 时默认沿用当前打开阶段的截止时间，到点自动变成 timeout（未回答不会被当作已回答）。同一用户同时只允许一个待回答项。",
+        _p(_GID, {"user": _S, "prompt": _S, "timeout_s": _N, "phase_id": _S}),
+        ["game_id", "user", "prompt"],
+    ),
+    _tool(
+        "user_reply",
+        "记录用户对提问的回答：给定 ask_id 时回答那一题；不传则回答该用户最近的待回答项。已回答/已超时的提问不能再回复（ASK_CLOSED / ASK_TIMEOUT）。用户主动发言（没人问他）请用 player_input。",
+        _p(_GID, {"user": _S, "text": _S, "ask_id": _S}),
+        ["game_id", "user", "text"],
+    ),
+    _tool(
+        "user_inbox",
+        "读取某用户的收件箱：未读的 tell_user 消息（按已读游标推进；mark_read=false 只查看）以及该用户待回答的提问。",
+        _p(_GID, {"user": _S, "mark_read": _B}),
+        ["game_id", "user"],
+    ),
+    _tool(
+        "player_input",
+        "人类玩家在客户端输入了一句话：自动送进正确频道并返回频道与可见成员。规则只依赖频道拓扑与阶段类型——夜晚：所在阵营频道（如狼人频道）→ 自己的私有频道（没有就自动建 `私-<玩家>`）；白天：public；已出局：dead。显式传 channel 可覆盖（仍校验成员资格）。不依赖任何角色名，自定义角色同样生效。",
+        _p(_GID, {"player": _S, "text": _S, "channel": _S}),
+        ["game_id", "player", "text"],
+    ),
 ]
 
 TOOL_NAMES = {t["name"] for t in TOOLS}
@@ -287,8 +330,20 @@ class Context:
 
 def _need(args, key):
     if key not in args or args[key] is None:
-        raise GameError("MISSING_ARG", f"缺少参数 {key}")
+        raise GameError("MISSING_ARG", f"缺少参数 {key}", "补全这个参数后再调用一次该工具")
     return args[key]
+
+
+_PHASE_NAMES = {"night": "夜晚", "day": "白天", "discussion": "讨论", "vote": "投票"}
+
+
+def _phase_name(a):
+    """Explicit phase name, or a kind-based default (small models often forget `name`)."""
+    kind = (a.get("kind") or "other").strip().lower()
+    name = a.get("name")
+    if isinstance(name, str) and name.strip():
+        return name
+    return _PHASE_NAMES.get(kind, "阶段")
 
 
 # -------------------------------------------------------------------- handlers
@@ -385,7 +440,7 @@ def _h_game_start(ctx: Context, a):
 
 def _h_phase_open(ctx: Context, a):
     g = ctx.game(_need(a, "game_id"))
-    return g.phase_open(_need(a, "name"), _need(a, "duration_s"), kind=a.get("kind", "other"), note=a.get("note", ""))
+    return g.phase_open(_phase_name(a), _need(a, "duration_s"), kind=a.get("kind", "other"), note=a.get("note", ""))
 
 
 def _h_phase_close(ctx: Context, a):
@@ -576,7 +631,82 @@ def _h_bot_run_phase(ctx: Context, a):
     )
 
 
+def _h_deal_roles(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    counts = _need(a, "counts")
+    if not isinstance(counts, dict):
+        raise GameError("BAD_COUNTS", "counts 必须是 {角色名: 数量} 对象")
+    initial = {}
+    unknown = []
+    for role in counts:
+        try:
+            initial[role] = ctx.packs.get_role(g.pack, role)["initial_properties"]
+        except GameError:
+            unknown.append(role)
+            initial[role] = {}
+    if unknown and not a.get("allow_custom"):
+        raise GameError(
+            "UNKNOWN_ROLE",
+            "规则包中没有这些角色：" + "、".join(unknown),
+            "先用 role_define 把角色写进规则包（自然语言即可），或显式传 allow_custom=true",
+        )
+    for role, props in (a.get("initial_props") or {}).items():
+        initial.setdefault(role, {}).update(props or {})
+    res = g.deal_roles(counts, initial, seed=a.get("seed"))
+    res["custom_roles"] = unknown
+    return res
+
+
+def _h_setup_channels(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    if a.get("faction_channels") is not None:
+        fc = a["faction_channels"]
+    else:
+        fc = {}
+        try:
+            declared = ctx.packs.faction_channels(g.pack)
+        except GameError:
+            declared = {}
+        for cname, roles in declared.items():
+            members = [n for n, p in g.players.items() if p.get("role") in roles]
+            if members:
+                fc[cname] = members
+    return g.setup_channels(faction_channels=fc)
+
+
+def _h_tell_user(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    return g.tell_user(a.get("users"), _need(a, "msg"))
+
+
+def _h_ask_user(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    return g.ask_user(_need(a, "user"), _need(a, "prompt"), timeout_s=a.get("timeout_s"), phase_id=a.get("phase_id"))
+
+
+def _h_user_reply(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    return g.user_reply(_need(a, "user"), _need(a, "text"), ask_id=a.get("ask_id"))
+
+
+def _h_user_inbox(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    return g.user_inbox(_need(a, "user"), mark_read=a.get("mark_read", True))
+
+
+def _h_player_input(ctx: Context, a):
+    g = ctx.game(_need(a, "game_id"))
+    return g.player_input(_need(a, "player"), _need(a, "text"), channel=a.get("channel") or None)
+
+
 HANDLERS = {
+    "deal_roles": _h_deal_roles,
+    "setup_channels": _h_setup_channels,
+    "tell_user": _h_tell_user,
+    "ask_user": _h_ask_user,
+    "user_reply": _h_user_reply,
+    "user_inbox": _h_user_inbox,
+    "player_input": _h_player_input,
     "pack_list": _h_pack_list,
     "pack_read": _h_pack_read,
     "role_define": _h_role_define,
@@ -630,6 +760,10 @@ INSTRUCTIONS = (
     "每个计时阶段打开后调用 bot_run_phase 让所有 AI 座位在截止时间内并发决策并落地（或对单个玩家 bot_think / bot_prompt+bot_apply）；"
     "bot_view 只暴露玩家自己的视角。status=TIMEOUT/LATE/PHASE_EXPIRED 表示该玩家本阶段没有有效动作，"
     "按角色卡“超时”条款处理。"
+    "面向人类用户：tell_user{users,msg} 发消息（users 可为玩家名/数组/\"all\"），ask_user{user,prompt} 提问（回答走 user_reply，超时自动 timeout），"
+    "user_inbox 读取未读消息；玩家在客户端主动说的话用 player_input 自动路由（夜晚：阵营频道→私人频道，白天：public，出局：dead）；"
+    "deal_roles 随机发牌，setup_channels 按角色卡 channel 声明自动建阵营频道与 私-<玩家> 频道。"
+    "保密：绝不向任何用户透露他人身份/阵营、夜间行动、他人属性、私有或 judge 频道内容。"
 )
 
 

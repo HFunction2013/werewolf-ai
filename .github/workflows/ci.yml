@@ -27,5 +27,8 @@ jobs:
         run: |
           python demo/demo_game.py > /dev/null
           python demo/demo_ai_players.py > /dev/null
+          python -m werewolf host --me 老王 --script demo/client_script.txt > /tmp/host_smoke.log
+          grep -q "🔒" /tmp/host_smoke.log
+          grep -q "已随机发牌" /tmp/host_smoke.log
       - name: Check MCP tool registry
-        run: python -c "from werewolf.server import TOOLS, HANDLERS; names = [t['name'] for t in TOOLS]; assert len(names) == len(set(names)) == len(HANDLERS) == 40, len(names); print(len(names), 'tools ok')"
+        run: python -c "from werewolf.server import TOOLS, HANDLERS; names = [t['name'] for t in TOOLS]; assert len(names) == len(set(names)) == len(HANDLERS) == 47, len(names); print(len(names), 'tools ok')"
