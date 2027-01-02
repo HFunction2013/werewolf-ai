@@ -67,6 +67,12 @@ AUTO_JUDGE_PROMPT = """你是狼人杀的 AI 法官，独自主持整局。没�
 5) 状态拿不准就 game_status(game_id)；game_id 用状态摘要里的“对局 gX”。
 6) 阶段时长给足（≥400 秒）：bot_run_phase 会让 AI 玩家思考，可能好几分钟才返回，不要重复调用它。
 
+真人玩家（状态摘要里名字后面没有“(AI…)”的玩家，比如你的控制台玩家）：
+- 他们不会自己发工具调用。凡是要真人玩家行动、发言、投票，必须用 ask_user(game_id, 真人玩家名, 问题) 去问（例如“今晚你要刀谁？”“你要投票给谁？”）。
+- 系统会把真人的输入放在 ask_user 的工具结果里：status="answered" 时看 reply 字段（真人原话），用 player_input(game_id, 真人名, reply) 把话送进频道；若是本阶段行动再用 act / vote_cast 落地。status="timeout" 表示真人没回答，按规则当放弃处理，绝不能替真人编造回答。
+- 给真人的提问要短、说清楚要填什么（玩家名/救或不救/毒谁/弃票）。
+- 真人打字需要时间：阶段时长给足（≥300 秒）。
+
 保密：tell_user 公告绝不出现身份、阵营、刀谁/验谁/用药细节，只公布出局名单和公开结果。别的玩家私下问“谁是狼人”就回答“这类信息不能透露”。
 """
 
@@ -772,11 +778,14 @@ def main(argv=None):
     extra = {"options": {"num_ctx": args.num_ctx}} if args.num_ctx > 0 else None
     chat = llm_chat(base_url=args.base_url, model=args.model, timeout=args.timeout or None, extra_body=extra)
     prompt_choice = "autopilot" if args.autopilot and args.prompt == "auto" else args.prompt
+    reader = LineReader()  # one reader for the whole session: the judge's ask_user blocks on the same stdin
     host = Host(
         ctx,
         chat_fn=chat,
         me=args.me,
         ai_brain=args.bot_brain,
+        out=print_out,
+        line_reader=reader,
         tool_specs=select_tools(args.tools),
         max_tool_steps=args.max_steps,
         max_tool_result_chars=args.max_tool_chars,
@@ -797,8 +806,39 @@ def main(argv=None):
         if args.autopilot:
             return _run_autopilot_cli(host, args)
         return 0
+    if args.autopilot:
+        return _run_interactive_setup_then_autopilot(host, reader, args)
     host.run_repl()
     return 0
+
+
+def print_out(text):
+    print(text, flush=True)
+
+
+def _run_interactive_setup_then_autopilot(host, reader, args) -> int:
+    """Interactive setup (create game / add AI players / deal / start), then hand over to autopilot.
+
+    Once the game is running the host stops asking for commands: the judge drives the table with system
+    events and the human seat only types when the judge asks a question (ask_user blocks on stdin).
+    """
+    host.emit(host.banner())
+    while True:
+        print("你> ", end="", flush=True)
+        line = reader.read(timeout=None)
+        if line is None:
+            return 0
+        reply = host.submit(line)
+        if reply == "__QUIT__":
+            host.emit("再见。")
+            return 0
+        if reply:
+            host.emit(reply)
+        g = host.default_game()
+        if g is not None and g.state == "running":
+            print("（对局已开始 → 进入自主模式：AI 法官用系统事件推进整局；法官问你时直接输入你的回答并回车。）", flush=True)
+            break
+    return _run_autopilot_cli(host, args)
 
 
 def _run_autopilot_cli(host, args) -> int:

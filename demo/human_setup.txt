@@ -1,0 +1,9 @@
+# werewolf-ai mixed table: 1 human console seat (--me 老王) + 4 AI players, autonomous mode
+# Usage: python3 -m werewolf host --me 老王 --autopilot < demo/human_setup.txt
+创建游戏 玩家：老王、阿明、小红、小刚、小芳
+加一个AI玩家 阿明 性格：沉稳，话不多
+加一个AI玩家 小红 性格：细心，喜欢推理
+加一个AI玩家 小刚 性格：激进，爱带节奏
+加一个AI玩家 小芳 性格：谨慎，随大流
+发牌 狼人*2 预言家*1 女巫*1 村民*1
+开始游戏

@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -402,6 +403,104 @@ class AutopilotTest(HostTestBase):
         self.assertEqual(host_mod.pick_system_prompt("mini", "autopilot"), host_mod.AUTO_JUDGE_PROMPT)
         self.assertIn("game_end", host_mod.AUTO_JUDGE_PROMPT)
         self.assertIn("保密", host_mod.AUTO_JUDGE_PROMPT)
+
+
+class HumanSeatAutopilotTest(HostTestBase):
+    """A human console player (--me) together with AI seats, in autonomous mode."""
+
+    def make_mixed_table(self, gid="g1"):
+        call_tool(self.ctx, "game_create", {"pack": "classic", "players": ["阿明", "老王", "小红", "小刚"], "game_id": gid})
+        call_tool(self.ctx, "assign_roles", {"game_id": gid, "assignments": {"阿明": "狼人", "老王": "村民", "小红": "预言家", "小刚": "女巫"}})
+        call_tool(self.ctx, "setup_channels", {"game_id": gid})
+        call_tool(self.ctx, "ai_seat_set", {"game_id": gid, "player": "小红", "brain": "replay", "replies": ["{}"]})
+        call_tool(self.ctx, "ai_seat_set", {"game_id": gid, "player": "小刚", "brain": "replay", "replies": ["{}"]})
+        call_tool(self.ctx, "game_start", {"game_id": gid})
+        return self.ctx.games[gid]
+
+    def test_human_seat_is_asked_and_their_answers_land_on_the_table(self):
+        g = self.make_mixed_table()
+        host, chat = self.make_host(
+            [
+                # event 1 (no open phase): the judge opens the night and ASKS the human wolf for a target
+                calls(
+                    tc("phase_open", {"game_id": "g1", "name": "第1夜", "duration_s": 300, "kind": "night"}, "c1"),
+                    tc("ask_user", {"game_id": "g1", "user": "阿明", "prompt": "今晚你要刀谁？", "timeout_s": 60}, "c2"),
+                    tc("act", {"game_id": "g1", "actor": "阿明", "text": "刀老王", "target": "老王"}, "c3"),
+                    tc("tell_user", {"game_id": "g1", "users": "all", "msg": "天黑了，请闭眼。"}, "c4"),
+                    tc("phase_close", {"game_id": "g1"}, "c5"),
+                ),
+                text("第1夜结束。"),
+                # event 2: settle the night
+                calls(
+                    tc("player_kill", {"game_id": "g1", "player": "老王", "cause": "夜晚出局"}, "d1"),
+                    tc("tell_user", {"game_id": "g1", "users": "all", "msg": "天亮了，昨晚出局：老王。"}, "d2"),
+                ),
+                text("天亮了，老王出局。"),
+                # event 3: vote phase -> ask the human for a vote, cast it, end
+                calls(
+                    tc("phase_open", {"game_id": "g1", "name": "第1天·投票", "duration_s": 300, "kind": "vote"}, "e1"),
+                    tc("ask_user", {"game_id": "g1", "user": "阿明", "prompt": "你要投票给谁？", "timeout_s": 60}, "e2"),
+                    tc("vote_cast", {"game_id": "g1", "voter": "阿明", "target": "小红"}, "e3"),
+                    tc("phase_close", {"game_id": "g1"}, "e4"),
+                    tc("game_end", {"game_id": "g1", "winner": "狼人阵营", "reason": "平民全部出局"}, "e5"),
+                ),
+                text("游戏结束，狼人阵营获胜。"),
+            ],
+            me="阿明",
+        )
+        host.game_id = "g1"
+        self.reader.put("老王")  # the human types their night target
+        self.reader.put("小红")  # ... and their vote
+        res = host.autopilot(max_events=5, stall_limit=2)
+        self.assertEqual(res["stopped"], "ended")
+        self.assertEqual(res["winner"], "狼人阵营")
+        self.assertEqual(len(res["events"]), 3)
+        # the judge really asked the human twice, and the human's lines were shown in the console
+        self.assertTrue(any(b.startswith("❓ [法官问你] 今晚你要刀谁？") for b in self.printed))
+        self.assertTrue(any(b.startswith("💬 [你 → 法官] 老王") for b in self.printed))
+        self.assertTrue(any(b.startswith("❓ [法官问你] 你要投票给谁？") for b in self.printed))
+        self.assertTrue(any(b.startswith("💬 [你 → 法官] 小红") for b in self.printed))
+        # answers came back to the model as tool results (status=replied + reply)
+        tool_texts = [m["content"] for c in chat.calls for m in c["messages"] if m["role"] == "tool"]
+        self.assertTrue(any('"reply": "老王"' in t and '"status": "answered"' in t for t in tool_texts))
+        self.assertTrue(any('"reply": "小红"' in t for t in tool_texts))
+        # and landed through the regular engine checks: act by the human wolf (target 老王), human vote (小红)
+        self.assertEqual(g.phases[0]["actions"][0]["actor"], "阿明")
+        self.assertEqual(g.phases[0]["actions"][0]["target"], "老王")
+        self.assertEqual(g.phases[1]["votes"]["阿明"]["target"], "小红")
+        self.assertEqual(g.asks[-1]["reply"], "小红")
+        self.assertFalse(g.players["老王"]["alive"])
+        # the human sees announcements addressed to everyone
+        self.assertIn("📢 [法官 → 全体] 天亮了，昨晚出局：老王。", self.printed)
+        self.assertEqual(g.state, "ended")
+        # nothing left in the stdin queue: exactly two lines were consumed (one per question)
+        self.assertIsNone(self.reader.read(timeout=0.01))
+
+    def test_interactive_setup_switches_to_autopilot_once_running(self):
+        from argparse import Namespace
+
+        from werewolf.host import _run_interactive_setup_then_autopilot
+
+        host, chat = self.make_host([text("（模型这次什么也没做）")], me="阿明")
+        for line in ["创建游戏 玩家：阿明、老王、小红", "加一个AI玩家 老王", "加一个AI玩家 小红", "发牌 狼人*1 村民*2", "开始游戏"]:
+            self.reader.put(line)
+        args = Namespace(max_events=2, stall_limit=1)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = _run_interactive_setup_then_autopilot(host, self.reader, args)
+        self.assertEqual(code, 2)  # stalled (the fake model does nothing), but autopilot was entered
+        g = host.default_game()
+        self.assertEqual(g.state, "running")
+        stdout = buf.getvalue()
+        self.assertIn("进入自主模式", stdout)
+        self.assertIn("系统事件", stdout)
+        # after switching, the model received a neutral system event, not a human setup command
+        self.assertEqual(len(chat.calls), 1)
+        last_user = [m for m in chat.calls[0]["messages"] if m["role"] == "user"][-1]["content"]
+        self.assertIn("系统事件", last_user)
+        # seats marked as AI in the digest, the human console player 阿明 is not
+        self.assertIn("老王(AI)", last_user)
+        self.assertIn("；玩家：阿明、", last_user)
 
 
 class ToolLoopTest(HostTestBase):

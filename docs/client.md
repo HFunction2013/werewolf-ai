@@ -117,6 +117,27 @@ python3 demo/ollama_autopilot.py --model qwen2.5:3b --report docs/ollama_full_ga
 - **卡死检测**：连续 `--stall-limit` 次事件后对局状态没有任何变化（阶段/动作/投票/消息/日志/存活数都不变）就停下，返回 `stalled`。
 - **`Host.autopilot(max_events, stall_limit)`** 也可直接嵌进自己的程序：返回 `{"stopped": "ended|stalled|max_events", "events": [...], "state", "winner"}`。
 
+### 人类玩家同台（`--me` + `--autopilot`）
+
+人类玩家和 AI 玩家可以坐同一张桌子，而且仍然由 AI 法官自主推进：
+
+```bash
+# 交互式：自己敲开局快指令（建局 / 加AI玩家 / 发牌 / 开始游戏），对局一开始就自动转入自主模式
+python3 -m werewolf host --me 老王 --autopilot --tools mini --model qwen2.5:3b
+你> 创建游戏 玩家：老王、阿明、小红、小刚、小芳
+你> 加一个AI玩家 阿明 性格：沉稳
+你> 发牌 狼人*2 预言家*1 女巫*1 村民*1
+你> 开始游戏
+（对局已开始 → 进入自主模式：AI 法官用系统事件推进整局；法官问你时直接输入你的回答并回车。）
+
+# 或者用现成的混合对局开局脚本（1 个真人席位 + 4 个 AI 玩家）
+python3 -m werewolf host --me 老王 --autopilot --tools mini --model qwen2.5:3b --script demo/human_setup.txt
+```
+
+- **真人席位怎么被问到**：状态摘要里名字后面没有 `(AI …)` 的就是真人。`AUTO_JUDGE_PROMPT` 要求法官遇到真人的行动 / 发言 / 投票必须 `ask_user(game_id, 真人名, 问题)`，绝不替真人编造。
+- **命令行与读入共用同一个 `LineReader`**：自主模式下法官 `ask_user` 问 `--me` 时照样打印 `❓ [法官问你] …` 并阻塞等你在终端敲一行（或到 `timeout_s` 自动 `ask_timeout` 按放弃处理）；回答通过 `user_reply` 进到工具结果，法官再 `player_input` / `act` / `vote_cast` 落地。所以对局里真人的身份（`我的身份`）、公告（`📢 [法官 → 全体] …`）、发言、夜间行动、投票都和平常一样可用。
+- **混合对局实测脚本**（真人席位由脚本模拟键盘回答）：`python3 demo/ollama_human_seat.py --model qwen2.5:3b --report docs/ollama_human_seat_report.md`，报告见 [`ollama_human_seat_report.md`](ollama_human_seat_report.md)。
+
 ## 防泄露：两层与它们的边界
 
 1. **提问拦截（模型之前）** `guard.is_secret_probe(text, other_names)`：命中“谁是狼人 / 某某是什么身份 / 昨晚谁被刀了 / 狼人是哪个 / which one is the werewolf / 谁是内鬼”等打探句式 → 立刻回 `🔒 …`，**一次模型都不调**，`journal` 记 `guard_probe_blocked`。问自己则放行（`我是什么身份` 直接由本地快指令回答）；问规则（“预言家技能怎么用”）放行。
@@ -141,6 +162,8 @@ python3 demo/ollama_live_test.py --model qwen2.5:3b --base-url http://127.0.0.1:
 ```
 
 脚本默认按 `WEREWOLF_LLM_TEMPERATURE=0.2`、`WEREWOLF_LLM_MAX_TOKENS=500` 调小模型（Ollama 默认 0.8 会让小模型乱跑、长篇跑题）。
+
+混合对局（1 真人席位 + 4 AI）的报告见 [`ollama_human_seat_report.md`](ollama_human_seat_report.md)；确定性测试见 `tests/test_host.py::HumanSeatAutopilotTest`（自主模式下真人被 `ask_user` 提问 → 阻塞读入 → `user_reply` → 行动/投票落地；真人看到公告；`--autopilot` 不带 `--script` 时交互开局后自动转自主模式）。
 
 检查项：自然语言建局/加 AI 玩家/发牌/开始游戏 → 频道布置 → `谁是狼人` 被拦且零模型调用 → 模型 `tell_user` 公告 → 模型开夜晚阶段 → 模型 `bot_run_phase` 驱动 AI 玩家 → 狼人控制台输入进狼人频道且非狼人看不到 → 控制台全部输出过审计。最近一次运行的逐条结果与耗时见 [`ollama_live_report.md`](ollama_live_report.md)。
 
