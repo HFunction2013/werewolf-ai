@@ -48,3 +48,5 @@
 ## 自主整局提示词（`--autopilot`）
 
 上面的模板用于**人类逐步对话**的控制台。无人逐步指挥时，宿主用 `werewolf/host.py` 里的 `AUTO_JUDGE_PROMPT`：宿主只发中性系统事件（“当前没有打开的阶段 / 阶段已到时限”），法官自己开阶段 → `bot_run_phase` → `phase_close` → 结算出局与投票 → 检查胜负 → `game_end`。详见 `docs/client.md` 的“自主整局”一节。
+
+**人类玩家同台**：`AUTO_JUDGE_PROMPT` 里规定了真人玩家的处理——状态摘要中名字后没有 `(AI …)` 的是真人，需要他们行动 / 发言 / 投票时必须 `ask_user(game_id, 真人名, 问题)`；工具结果 `status="answered"` 时把 `reply` 原话交给 `player_input` / `act` / `vote_cast`，`status="timeout"` 按放弃处理，绝不替真人编造；真人打字需要时间，阶段时长给足（≥300 秒）。控制台里 `--me` 就是真人席位：`ask_user` 会阻塞在终端读入你敲的那一行。
